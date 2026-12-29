@@ -4,7 +4,7 @@ name: CI
 # README.md. CI does not open a real connection or run a fuzz campaign. It
 # builds the CLI binaries under MLton (compile-only, proves the shims still
 # link against the current sml-tls) and runs the genuinely pure,
-# deterministic test suite (ByteVec + BogoArgs, see test/test.sml) under
+# deterministic test suite (see test/test.sml) under
 # both compilers, gated on byte-identical output like every other repo in
 # the fleet.
 

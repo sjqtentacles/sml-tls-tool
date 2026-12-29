@@ -4,14 +4,9 @@
 
    Philosophy mirrors sml-httpc-tool: keep ALL protocol logic in the pure
    core (sml-tls). This file only owns byte transport: open a socket,
-   feed received bytes to `TlsClient.step` / `TlsServer.step`, send back
-   the bytes the state machine returns. No protocol decisions here.
-
-   The sml-tls library is sans-IO and pre-J1: the caller currently does
-   record-layer decryption offboard. This shim accordingly treats the
-   AEAD boundary as opaque and just passes raw record bytes to `step`.
-   The shim is wired to compile and launch NOW; functional interop is
-   the J2 gate (after J1 installs AEAD into the state machine). *)
+   feed received bytes to `TlsClient.step` / `TlsServer.step` (through the
+   pure HandshakePump), send back the bytes the state machine returns. No
+   protocol decisions here. *)
 
 structure SocketShim :> SOCKET_SHIM =
 struct
@@ -45,43 +40,63 @@ struct
         NONE => []
       | SOME p => [readFileBytes p handle _ => raise Shim ("cannot read " ^ p)]
 
-  (* Drain `toSend` to the socket, then loop receiving chunks and feeding
-     them to `step`. `step` returns the new state and a list of byte
-     strings to send back to the peer. We pump until either the state
-     machine signals Connected or the peer closes the socket. *)
-  fun pumpStep {sock, step, isConnected, toSend, state} =
+  (* Send all of `s`; one sendVec may take only part of it. *)
+  fun sendBytes (sock, s) =
     let
-      (* Send any pending bytes the state machine produced. *)
-      fun sendAll [] = ()
-        | sendAll (b :: bs) =
-            let val n = Socket.sendVec (sock, Word8VectorSlice.full (toVec b))
-            in if Word8VectorSlice.length (Word8VectorSlice.full (toVec b)) = n
-               then sendAll bs
-               else raise Shim "short send" end
-      val () = sendAll toSend
-      (* Receive a chunk and feed it. *)
+      fun loop slice =
+        if Word8VectorSlice.length slice = 0 then ()
+        else loop (Word8VectorSlice.subslice (slice, Socket.sendVec (sock, slice), NONE))
+    in loop (Word8VectorSlice.full (toVec s)) end
+
+  (* Receive chunks and give them to `feed` (HandshakePump.feedClient or
+     feedServer), sending back what it returns, until the handshake is done.
+     Raises Shim when it fails or the peer closes first. *)
+  fun pump {sock, feed, state, dbg} =
+    let
       val chunk = Socket.recvVec (sock, 65536)
+      val n = Word8Vector.length chunk
     in
-      if Word8Vector.length chunk = 0 then
-        (if isConnected state then ()
-         else raise Shim "peer closed before handshake completed")
+      if n = 0 then raise Shim "peer closed before handshake completed"
       else
         let
-          val (state', toSend') = step (state, fromVec chunk)
+          val (state', toSend, progress) = feed (state, fromVec chunk)
         in
-          if isConnected state' then sendAll toSend'
-          else pumpStep {sock = sock, step = step, isConnected = isConnected,
-                         toSend = toSend', state = state'}
+          dbg ("step: recv=" ^ Int.toString n
+               ^ " toSend=" ^ Int.toString (List.length toSend));
+          case progress of
+              HandshakePump.Failed why =>
+                (* The peer may be gone already; report why, not that. *)
+                (List.app (fn b => sendBytes (sock, b)) toSend handle _ => ();
+                 raise Shim why)
+            | HandshakePump.Done =>
+                (List.app (fn b => sendBytes (sock, b)) toSend; dbg "CONNECTED")
+            | HandshakePump.NeedMore =>
+                (List.app (fn b => sendBytes (sock, b)) toSend;
+                 pump {sock = sock, feed = feed, state = state', dbg = dbg})
         end
     end
 
-  fun clientHandshake {host, port, x25519PrivateKey, clientRandom,
-                       legacySessionId, cipherSuites} =
+  fun debugLine s =
+    if OS.Process.getEnv "TLS_DEBUG" <> NONE
+    then TextIO.output (TextIO.stdErr, s ^ "\n") else ()
+
+  fun connectTo (host, port) =
     let
       val addr = INetSock.toAddr (resolve host, port)
       val sock = INetSock.TCP.socket ()
       val () = Socket.connect (sock, addr)
         handle e => (Socket.close sock; raise Shim ("connect failed: " ^ exnMessage e))
+    in sock end
+
+  (* Run `drive` on `sock` and close it either way. *)
+  fun closing (sock, drive) =
+    (drive () handle e => (Socket.close sock; raise e); Socket.close sock)
+
+  (* The client handshake on a connected socket; `preamble` is sent first. *)
+  fun runClient (sock, preamble)
+                {host, port = _ : int, x25519PrivateKey, clientRandom,
+                 legacySessionId, cipherSuites} =
+    let
       val cfg : TlsClient.clientConfig = {
         x25519PrivateKey = x25519PrivateKey,
         p256PrivateKey   = NONE,
@@ -103,116 +118,54 @@ struct
                               | NONE => 0),
         sigAlgs          = [TlsHandshake.sigRsaPssRsaSha256]
       }
-      val (st0, chBytes) = TlsClient.startHandshake cfg
-        handle e => (Socket.close sock; raise Shim ("startHandshake: " ^ exnMessage e))
-      val debug = OS.Process.getEnv "TLS_DEBUG" <> NONE
-      fun dbg s = if debug then TextIO.output (TextIO.stdErr, s ^ "\n") else ()
-      fun errStr st =
-        case TlsClient.error st of
-            NONE => "none" | SOME w => Word8.toString w
-      fun sendAll [] = ()
-        | sendAll (b :: bs) =
-            (ignore (Socket.sendVec (sock, Word8VectorSlice.full (toVec b)));
-             sendAll bs)
-      (* Diagnostic, bounded pump: feed received chunks to TlsClient.step,
-         reporting connect/error progress. Bounded so it always terminates. *)
-      fun pump (state, toSend, iters) =
-        if iters <= 0 then raise Shim "handshake did not converge (iteration cap)"
-        else
-          (sendAll toSend;
-           if TlsClient.isConnected state then
-             dbg "CONNECTED"
-           else
-             let val chunk = Socket.recvVec (sock, 65536)
-             in
-               if Word8Vector.length chunk = 0 then
-                 (if TlsClient.isConnected state then dbg "CONNECTED"
-                  else raise Shim ("peer closed; connected=false error="
-                                   ^ errStr state))
-               else
-                 let val (state', toSend') = TlsClient.step (state, fromVec chunk)
-                 in
-                   dbg ("step: recv=" ^ Int.toString (Word8Vector.length chunk)
-                        ^ " connected=" ^ Bool.toString (TlsClient.isConnected state')
-                        ^ " error=" ^ errStr state'
-                        ^ " toSend=" ^ Int.toString (List.length toSend'));
-                   (case TlsClient.error state' of
-                        SOME w => (sendAll toSend';
-                                   raise Shim ("client error alert=" ^ Word8.toString w))
-                      | NONE => pump (state', toSend', iters - 1))
-                 end
-             end)
+      val (client, hello) = HandshakePump.startClient cfg
+        handle e => raise Shim ("startHandshake: " ^ exnMessage e)
     in
-      (pump (st0, [chBytes], 16) handle e => (Socket.close sock; raise e))
-      ; Socket.close sock
+      sendBytes (sock, preamble ^ hello);
+      pump {sock = sock, feed = HandshakePump.feedClient, state = client,
+            dbg = debugLine}
     end
 
-  fun serverHandshake {port, x25519PrivateKey, serverRandom, cipherSuite} =
+  (* The server handshake on a connected socket; `preamble` is sent first. *)
+  fun runServer (sock, preamble)
+                {port = _ : int, x25519PrivateKey, serverRandom, cipherSuite} =
+    let
+      val cfg : TlsServer.serverConfig = {
+        x25519PrivateKey = x25519PrivateKey,
+        p256PrivateKey   = NONE,
+        serverRandom     = serverRandom,
+        cipherSuite      = cipherSuite,
+        legacySessionId  = "",
+        extensions       = [],
+        certChain        = [],
+        rsaPrivateKeyDer = "",
+        sigAlg           = TlsHandshake.sigRsaPssRsaSha256,
+        now              = 0,
+        sigAlgs          = []
+      }
+    in
+      sendBytes (sock, preamble);
+      pump {sock = sock, feed = HandshakePump.feedServer,
+            state = HandshakePump.startServer cfg, dbg = debugLine}
+    end
+
+  fun clientHandshakeWith preamble args =
+    let val sock = connectTo (#host args, #port args)
+    in closing (sock, fn () => runClient (sock, preamble) args) end
+
+  fun clientHandshake args = clientHandshakeWith "" args
+
+  fun serverHandshake args =
     let
       val listen = INetSock.TCP.socket ()
-      val () = Socket.bind (listen, INetSock.any port)
+      val () = Socket.bind (listen, INetSock.any (#port args))
       val () = Socket.listen (listen, 1)
       val (sock, _) = Socket.accept listen
         handle e => (Socket.close listen; raise Shim ("accept: " ^ exnMessage e))
       val () = Socket.close listen
-      (* The server flow is: receive a TLSPlaintext record containing the
-         ClientHello handshake message, parse out the handshake header
-         to get the body, call receiveClientHello, then produceServerHello
-         with the supplied config, then pump subsequent records through
-         step. Until J1, step is a no-op; we still drive bytes for the
-         differential harnesses. *)
-      fun drive () =
-        let
-          val chunk = Socket.recvVec (sock, 65536)
-        in
-          if Word8Vector.length chunk = 0 then ()
-          else
-            let
-              val s = fromVec chunk
-              (* Decode the outer TLSPlaintext record. *)
-              val recd =
-                case TlsRecord.decodePlaintext s of
-                    NONE => raise Shim "malformed record from client"
-                  | SOME (r, _) => r
-              val frag = #fragment recd
-              (* Decode the handshake header to get the ClientHello body. *)
-              val chBody =
-                case TlsHandshake.decodeMessage frag of
-                    NONE => raise Shim "malformed ClientHello"
-                  | SOME ({msgType = TlsHandshake.ClientHello, body}, "") => body
-                  | _ => raise Shim "expected ClientHello"
-              val st0 = TlsServer.receiveClientHello chBody
-              val cfg : TlsServer.serverConfig = {
-                x25519PrivateKey = x25519PrivateKey,
-                p256PrivateKey   = NONE,
-                serverRandom     = serverRandom,
-                cipherSuite      = cipherSuite,
-                legacySessionId  = "",
-                extensions       = [],
-                certChain        = [],
-                rsaPrivateKeyDer = "",
-                sigAlg           = TlsHandshake.sigRsaPssRsaSha256,
-                now              = 0,
-                sigAlgs          = []
-              }
-              val (st1, shBytes) = TlsServer.produceServerHello (st0, cfg)
-              val () = ignore (Socket.sendVec (sock, Word8VectorSlice.full (toVec shBytes)))
-              (* Pump remaining bytes through step. *)
-              fun loop st =
-                let val c = Socket.recvVec (sock, 65536)
-                in if Word8Vector.length c = 0 then ()
-                   else
-                     let val (st', toSend) = TlsServer.step (st, fromVec c)
-                         fun sendAll [] = ()
-                           | sendAll (b :: bs) =
-                               (ignore (Socket.sendVec (sock, Word8VectorSlice.full (toVec b)));
-                                sendAll bs)
-                     in sendAll toSend; loop st' end
-                end
-            in loop st1 end
-        end
-    in
-      (drive () handle e => (Socket.close sock; raise e))
-      ; Socket.close sock
-    end
+    in closing (sock, fn () => runServer (sock, "") args) end
+
+  fun serverHandshakeDialing {host, preamble} args =
+    let val sock = connectTo (host, #port args)
+    in closing (sock, fn () => runServer (sock, preamble) args) end
 end

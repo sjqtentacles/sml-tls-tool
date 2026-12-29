@@ -25,11 +25,17 @@ sig
   val defaultArgs : args
 
   (* Parse a full argv (as from CommandLine.arguments ()) into an args
-     record. Raises BadArg on a malformed -port or unknown -*-version. An
+     record. Raises BadArg on a malformed -port, an unknown -*-version, or a
+     -port, -*-version or -expect-msg with no value after it. An
      unrecognised flag (and any following bare token) is not an error -- it
      is stashed into `rest`, since BoGo passes many flags this shim does not
      yet act on. *)
   val parseArgs : string list -> args
+
+  (* The octets a shim must write before its first TLS byte: the value of
+     `-shim-id`, a 64-bit unsigned integer, in little-endian order. "" when
+     the flag was not given. Raises BadArg when the value is not one. *)
+  val shimIdPreamble : args -> string
 
   (* Map a BoGo version string ("TLS1".."TLS1.3") to the two-byte TLS
      version word. Raises BadArg on an unrecognised string. *)

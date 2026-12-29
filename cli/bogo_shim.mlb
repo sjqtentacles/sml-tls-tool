@@ -5,6 +5,10 @@ $(SML_LIB)/basis/unsafe.mlb
 ../lib/github.com/sjqtentacles/sml-tls/sources.mlb
 ../src/bytevec.sig
 ../src/bytevec.sml
+../src/recordframer.sig
+../src/recordframer.sml
+../src/handshakepump.sig
+../src/handshakepump.sml
 ../src/socket_shim.sig
 ../src/socket_shim.sml
 ../src/bogoargs.sig
