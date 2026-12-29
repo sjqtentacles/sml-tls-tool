@@ -10,14 +10,15 @@
          -server / -client   role
          -port N              TCP port to connect to (loopback), in both roles
          -shim-id N           sent as 8 little-endian bytes before any TLS
-         -expect-handshake-success / -expect-.*-error   expected outcomes
+         -expect-handshake-success   expected outcome
          -min-version / -max-version  TLS version bounds
          -cipher ...          cipher selection
          ... many more; we recognise a starter subset and ignore the rest.
      - The shim performs the TLS handshake over a real TCP socket (the
        runner wires a loopback port).
-     - On success, the shim exits 0; on failure, exits non-zero. Some
-       tests assert specific outcomes via -expect-* flags.
+     - On success, the shim exits 0; on failure, exits non-zero. A test
+       that wants a failure is judged by the runner, from the exit status
+       and stderr: no flag tells the shim to expect one.
 
    PORTING.md: https://boringssl.googlesource.com/boringssl/+/master/ssl/test/PORTING.md
 
@@ -66,18 +67,10 @@ struct
                  OS.Process.exit OS.Process.failure)
     in
       (doHandshake a;
-       (* If the runner asked for handshake success, exit 0.
-          If it asked for an error, the fact that we got here is a failure. *)
-       if #expectError a <> NONE then
-         (TextIO.output (TextIO.stdErr,
-            "bogo-shim: expected error but handshake succeeded\n");
-          OS.Process.exit OS.Process.failure)
-       else OS.Process.exit OS.Process.success)
+       OS.Process.exit OS.Process.success)
       handle e =>
         (TextIO.output (TextIO.stdErr,
            "bogo-shim: " ^ exnMessage e ^ "\n");
-         (* If we expected an error, then a thrown exception is success. *)
-         if #expectError a <> NONE then OS.Process.exit OS.Process.success
-         else OS.Process.exit OS.Process.failure)
+         OS.Process.exit OS.Process.failure)
     end
 end

@@ -95,8 +95,8 @@ deterministic here is the transport-adjacent code this tool owns:
 - **`src/handshakepump.sig`/`.sml`** — driving a handshake from bytes that
   arrive in arbitrary pieces.
 
-`test/test.sml` (75 assertions) exercises them — round-trips
-over all 256 byte values, the documented 32-bit `-port` overflow behavior,
+`test/test.sml` (84 assertions) exercises them — round-trips
+over all 256 byte values, the `-port` range,
 every recognised flag alone and in combination, unrecognised-flag
 stashing, and a client and a server handshaking in memory over streams cut
 into pieces — and is held to the same dual-compiler byte-identical bar as
@@ -135,7 +135,7 @@ roles and first writes its `-shim-id`. `-ipv6` is not supported.
 
 The shim parses the BoGo CLI flag subset (`-server`/`-client`, `-port`,
 `-min-version`/`-max-version`, `-expect-handshake-success`,
-`-expect-.*-error`, `-expect-msg`, `-shim-id`) and delegates the handshake to
+`-expect-msg`, `-shim-id`) and delegates the handshake to
 `SocketShim`. PORTING.md for the shim protocol:
 <https://boringssl.googlesource.com/boringssl/+/master/ssl/test/PORTING.md>.
 
