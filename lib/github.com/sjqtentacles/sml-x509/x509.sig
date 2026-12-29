@@ -95,7 +95,10 @@ sig
   (* ---- the certificate ---- *)
   type cert
 
-  (* Decode a single DER certificate; raises [X509] on malformed input. *)
+  (* Decode a single DER certificate; raises [X509] on malformed input,
+     including an OID arc or small integer over 2^31 - 1.  RSASSA-PSS with
+     parameters that cannot be verified here (another hash, or an MGF1 hash that
+     differs from the message hash) reads as [UnknownSigAlg]. *)
   val parse : string -> cert
   (* Decode every CERTIFICATE block in a PEM document, in order. *)
   val parsePem : string -> cert list
@@ -172,8 +175,13 @@ sig
        - issuer/subject name linkage,
        - the validity window contains [time] (notBefore <= time <= notAfter),
        - every non-leaf certificate asserts CA = TRUE in basicConstraints,
+       - no CA's pathLenConstraint is exceeded (self-issued intermediates are
+         not counted, RFC 5280 6.1.4),
        - the RSA signature verifies against the issuer's key.
-     Returns [ChainOk] on success or [ChainError why] otherwise.  Roots are
+     Every root and intermediate with a matching name is tried.  Returns
+     [ChainOk] on success or [ChainError why], the first reason met, otherwise.
+     At most 100 signatures, plus one per intermediate, are checked; an input
+     that needs more is a [ChainError].  Roots are
      trusted by identity; a root's own (self-signed) signature is still checked. *)
   val verifyChain : { cert : cert
                     , intermediates : cert list
