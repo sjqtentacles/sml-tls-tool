@@ -74,27 +74,36 @@ struct
   type node = { cls : int, constructed : bool, tag : int
               , start : int, contentOff : int, contentLen : int, endOff : int }
 
-  (* read a DEFINITE length at [pos]; returns (length, posAfterLength) *)
-  fun readLen (s, pos) =
-    let val size = String.size s
-        val () = if pos >= size then raise X509 "truncated length" else ()
+  (* Host integers read from the input are capped at 2^31 - 1, so that no step
+     overflows and both compilers accept and reject the same values.
+     [accum] is acc * base + digit, or X509 when that exceeds the cap. *)
+  val maxHostInt = 2147483647
+  fun accum (what, base, acc, digit) =
+    if acc > (maxHostInt - digit) div base
+    then raise X509 (what ^ " too large")
+    else acc * base + digit
+
+  (* read a DEFINITE length at [pos], before [limit]; returns
+     (length, posAfterLength) *)
+  fun readLen (s, pos, limit) =
+    let val () = if pos >= limit then raise X509 "truncated length" else ()
         val b0 = byteAt (s, pos)
     in
       if b0 < 0x80 then (b0, pos + 1)
       else
         let val n = b0 - 0x80
             val () = if n = 0 then raise X509 "indefinite length not allowed" else ()
-            val () = if pos + n >= size then raise X509 "truncated long-form length" else ()
+            val () = if n > 4 then raise X509 "length too large" else ()
+            val () = if pos + n >= limit then raise X509 "truncated long-form length" else ()
             fun loop (i, acc) =
-              if i = n then acc else loop (i + 1, acc * 256 + byteAt (s, pos + 1 + i))
+              if i = n then acc else loop (i + 1, accum ("length", 256, acc, byteAt (s, pos + 1 + i)))
         in (loop (0, 0), pos + 1 + n) end
     end
 
-  (* read one TLV node starting at [pos] *)
-  fun readTLV (s, pos) : node =
+  (* read one TLV node starting at [pos] and ending no later than [limit] *)
+  fun readTLVWithin (s, pos, limit) : node =
     let
-      val size = String.size s
-      val () = if pos >= size then raise X509 "truncated identifier" else ()
+      val () = if pos >= limit then raise X509 "truncated identifier" else ()
       val id = byteAt (s, pos)
       val cls = id div 64
       val constructed = (id div 32) mod 2 = 1
@@ -104,30 +113,35 @@ struct
         if low <> 31 then (low, pos + 1)
         else
           let fun loop (i, acc) =
-                let val () = if i >= size then raise X509 "truncated high tag" else ()
+                let val () = if i >= limit then raise X509 "truncated high tag" else ()
                     val b = byteAt (s, i)
-                    val acc' = acc * 128 + (b mod 128)
+                    val acc' = accum ("tag number", 128, acc, b mod 128)
                 in if b < 0x80 then (acc', i + 1) else loop (i + 1, acc') end
           in loop (pos + 1, 0) end
-      val (len, contentOff) = readLen (s, idEnd)
+      val (len, contentOff) = readLen (s, idEnd, limit)
+      val () = if len > limit - contentOff
+               then raise X509 (if limit = String.size s then "length exceeds input"
+                                else "element exceeds its container")
+               else ()
       val endOff = contentOff + len
-      val () = if endOff > size then raise X509 "length exceeds input" else ()
     in
       { cls = cls, constructed = constructed, tag = tag
       , start = pos, contentOff = contentOff, contentLen = len, endOff = endOff }
     end
+
+  fun readTLV (s, pos) = readTLVWithin (s, pos, String.size s)
 
   (* the contents octets of a node *)
   fun content (s, (n : node)) = String.substring (s, #contentOff n, #contentLen n)
   (* the verbatim whole-element octets (header + contents) *)
   fun raw (s, (n : node)) = String.substring (s, #start n, #endOff n - #start n)
 
-  (* the child TLVs of a constructed node, in order *)
+  (* the child TLVs of a constructed node, in order; each must end inside it *)
   fun children (s, (n : node)) =
     let val stop = #endOff n
         fun loop pos =
           if pos >= stop then []
-          else let val c = readTLV (s, pos) in c :: loop (#endOff c) end
+          else let val c = readTLVWithin (s, pos, stop) in c :: loop (#endOff c) end
     in loop (#contentOff n) end
 
   (* ---- small primitive decoders over a node ---- *)
@@ -137,7 +151,7 @@ struct
     let val c = content (s, n)
         fun loop (i, acc) =
           if i >= String.size c then acc
-          else loop (i + 1, acc * 256 + Char.ord (String.sub (c, i)))
+          else loop (i + 1, accum ("INTEGER", 256, acc, byteAt (c, i)))
     in loop (0, 0) end
 
   fun boolOf (s, n) = String.size (content (s, n)) > 0
@@ -152,7 +166,7 @@ struct
       fun readSub (j, v) =
         if j >= len then raise X509 "truncated OID"
         else let val b = byteAt (c, j)
-                 val v' = v * 128 + (b mod 128)
+                 val v' = accum ("OID arc", 128, v, b mod 128)
              in if b < 0x80 then (v', j + 1) else readSub (j + 1, v') end
       fun loop (i, acc) =
         if i >= len then List.rev acc
@@ -220,15 +234,33 @@ struct
     let
       val c = content (s, tNode)
       fun d2 i = (byteAt (c, i) - 48) * 10 + (byteAt (c, i + 1) - 48)
+      (* DER requires exactly [n] digits and a final Z (RFC 5280 4.1.2.5) *)
+      fun checkForm n =
+        if String.size c = n + 1 andalso String.sub (c, n) = #"Z"
+           andalso CharVector.all Char.isDigit (String.substring (c, 0, n))
+        then () else raise X509 "malformed time"
+      fun daysIn (y, m) =
+        if m = 2 then
+          (if y mod 4 = 0 andalso (y mod 100 <> 0 orelse y mod 400 = 0)
+           then 29 else 28)
+        else if m = 4 orelse m = 6 orelse m = 9 orelse m = 11 then 30
+        else 31
+      fun checkRange (t : time) =
+        if #month t >= 1 andalso #month t <= 12
+           andalso #day t >= 1 andalso #day t <= daysIn (#year t, #month t)
+           andalso #hour t <= 23 andalso #minute t <= 59 andalso #second t <= 59
+        then t else raise X509 "time out of range"
     in
       if #tag tNode = 23 then                          (* UTCTime YYMMDDHHMMSSZ *)
-        let val yy = d2 0
+        let val () = checkForm 12
+            val yy = d2 0
             val year = if yy < 50 then 2000 + yy else 1900 + yy
-        in { year = year, month = d2 2, day = d2 4
-           , hour = d2 6, minute = d2 8, second = d2 10 } end
+        in checkRange { year = year, month = d2 2, day = d2 4
+                      , hour = d2 6, minute = d2 8, second = d2 10 } end
       else if #tag tNode = 24 then                     (* GeneralizedTime YYYYMMDD... *)
-        { year = d2 0 * 100 + d2 2, month = d2 4, day = d2 6
-        , hour = d2 8, minute = d2 10, second = d2 12 }
+        ( checkForm 14
+        ; checkRange { year = d2 0 * 100 + d2 2, month = d2 4, day = d2 6
+                     , hour = d2 8, minute = d2 10, second = d2 12 } )
       else raise X509 "unexpected time type"
     end
 
@@ -237,29 +269,39 @@ struct
       (nb :: na :: _) => { notBefore = parseTime (s, nb), notAfter = parseTime (s, na) }
     | _ => raise X509 "malformed Validity"
 
-  (* RSASSA-PSS-params (RFC 4055): pull the hash and salt length, with the
-     RFC defaults (SHA-1, salt 20) when absent. *)
+  (* RSASSA-PSS-params (RFC 4055): the hash and salt length, with the RFC
+     defaults (SHA-1, MGF1 with SHA-1, salt 20, trailer 1) when absent.  NONE
+     when the parameters ask for something sml-rsa cannot do: another hash,
+     an MGF1 hash that differs from the message hash, or another trailer. *)
   fun parsePssParams (s, paramsNode) =
     let
       val kids = children (s, paramsNode)
-      fun scan ([], hash, salt) = { hash = hash, saltLen = salt }
-        | scan (k :: rest, hash, salt) =
-            if #cls k = 2 andalso #tag k = 0 then          (* [0] hashAlgorithm *)
-              (case children (s, k) of
-                 (alg :: _) =>
-                   (case children (s, alg) of
-                      (oidN :: _) =>
-                        (case hashOfOid (oidOf (s, oidN)) of
-                           SOME h => scan (rest, h, salt)
-                         | NONE => scan (rest, hash, salt))
-                    | _ => scan (rest, hash, salt))
-               | _ => scan (rest, hash, salt))
-            else if #cls k = 2 andalso #tag k = 2 then     (* [2] saltLength *)
-              (case children (s, k) of
-                 (intN :: _) => scan (rest, hash, uintOf (s, intN))
-               | _ => scan (rest, hash, salt))
-            else scan (rest, hash, salt)
-    in scan (kids, Rsa.SHA1, 20) end
+      (* the single element inside the EXPLICIT tag [t], if present *)
+      fun field t =
+        case List.find (fn k => #cls k = 2 andalso #tag k = t) kids of
+          NONE => NONE
+        | SOME k => (case children (s, k) of
+                       [v] => SOME v
+                     | _ => raise X509 "malformed RSASSA-PSS-params")
+      fun hashOf algNode =
+        case children (s, algNode) of
+          (oidN :: _) => hashOfOid (oidOf (s, oidN))
+        | [] => raise X509 "malformed AlgorithmIdentifier"
+      fun mgfHashOf algNode =
+        case children (s, algNode) of
+          [oidN, hashN] =>
+            if oidOf (s, oidN) = [1,2,840,113549,1,1,8] then hashOf hashN else NONE
+        | _ => NONE
+      val hash = case field 0 of NONE => SOME Rsa.SHA1 | SOME n => hashOf n
+      val mgfHash = case field 1 of NONE => SOME Rsa.SHA1 | SOME n => mgfHashOf n
+      val saltLen = case field 2 of NONE => 20 | SOME n => uintOf (s, n)
+      val trailer = case field 3 of NONE => 1 | SOME n => uintOf (s, n)
+    in
+      case hash of
+        SOME h => if mgfHash = hash andalso trailer = 1
+                  then SOME { hash = h, saltLen = saltLen } else NONE
+      | NONE => NONE
+    end
 
   fun parseSigAlg (s, algNode) : sigAlg =
     case children (s, algNode) of
@@ -272,7 +314,9 @@ struct
           else if oid = [1,2,840,113549,1,1,13] then Sha512WithRsa
           else if oid = [1,2,840,113549,1,1,10] then
             (case rest of
-               (p :: _) => RsaPss (parsePssParams (s, p))
+               (p :: _) => (case parsePssParams (s, p) of
+                              SOME ps => RsaPss ps
+                            | NONE => UnknownSigAlg oid)
              | [] => RsaPss { hash = Rsa.SHA1, saltLen = 20 })
           else if oid = [1,2,840,10045,4,3,2] then EcdsaWithSha256
           else if oid = [1,2,840,10045,4,3,3] then EcdsaWithSha384
@@ -347,7 +391,11 @@ struct
       val (serialN, issuerN, validN, subjectN, spkiN, moreKids) =
         case afterVer of
           (serialN :: sigInnerN :: issuerN :: validN :: subjectN :: spkiN :: more) =>
-            (ignore sigInnerN; (serialN, issuerN, validN, subjectN, spkiN, more))
+            (* RFC 5280 4.1.1.2: the signed copy of the AlgorithmIdentifier must
+               equal the outer one, which the signature does not cover *)
+            if raw (der, sigInnerN) = raw (der, algN)
+            then (serialN, issuerN, validN, subjectN, spkiN, more)
+            else raise X509 "signature algorithm mismatch"
         | _ => raise X509 "tbsCertificate missing required fields"
 
       val serialContent = content (der, serialN)
@@ -589,30 +637,101 @@ struct
       fun isTrustedRoot (c : cert) =
         List.exists (fn r => #der r = #der c) roots
 
-      fun verOk (c, iss) = verifySignature { cert = c, issuer = iss } = Verified
+      (* Every RSA verification goes through here, so that a set of hostile
+         certificates costs a bounded amount of work. *)
+      exception TooMuchWork
+      val checksLeft = ref (100 + List.length intermediates)
+      fun verOk (c, iss) =
+        if !checksLeft <= 0 then raise TooMuchWork
+        else ( checksLeft := !checksLeft - 1
+             ; verifySignature { cert = c, issuer = iss } = Verified )
 
-      fun loop (c : cert, fuel) =
-        if fuel <= 0 then ChainError "chain too long (possible loop)"
-        else if not (timeOk c) then ChainError "certificate outside its validity window"
-        else if #issuerDer c = #subjectDer c andalso isTrustedRoot c then
-          (if verifySelfSigned c = Verified then ChainOk
-           else ChainError "trusted root self-signature does not verify")
-        else
-          case List.find (fn r => #subjectDer r = #issuerDer c) roots of
-            SOME r =>
-              if not (isCA r) then ChainError "issuer is not a CA"
-              else if not (timeOk r) then ChainError "issuer outside its validity window"
-              else if verOk (c, r) then ChainOk
-              else ChainError "signature does not verify against trusted root"
-          | NONE =>
-              (case List.find (fn i => #subjectDer i = #issuerDer c) intermediates of
-                 SOME i =>
-                   if not (isCA i) then ChainError "intermediate is not a CA"
-                   else if not (verOk (c, i)) then
-                     ChainError "signature does not verify against intermediate"
-                   else loop (i, fuel - 1)
-               | NONE => ChainError "no issuer certificate found")
+      fun selfIssued (c : cert) = #issuerDer c = #subjectDer c
+
+      (* every certificate whose subject is [c]'s issuer, those whose key id
+         matches [c]'s authorityKeyIdentifier first *)
+      fun issuersOf (c : cert, certOf) certs =
+        let
+          val named = List.filter (fn i => #subjectDer (certOf i) = #issuerDer c) certs
+          val (match, other) =
+            case authorityKeyId c of
+              NONE => ([], named)
+            | aki => List.partition (fn i => subjectKeyId (certOf i) = aki) named
+        in match @ other end
+
+      (* RFC 5280 6.1.4: at most pathLen non-self-issued intermediates may
+         follow a CA; [below] counts them. *)
+      fun pathLenOk (c, below) =
+        case basicConstraints c of
+          SOME { pathLen = SOME n, ... } => below <= n
+        | _ => true
+
+      val pool = Vector.fromList intermediates
+      val reached = Array.array (Vector.length pool, false)
+      val indices = List.tabulate (Vector.length pool, fn i => i)
+
+      (* The first problem met, reported when no path works. *)
+      val problem = ref NONE
+      fun note why =
+        case !problem of NONE => problem := SOME why | SOME _ => ()
+
+      (* Does [c] end a path, or which intermediates may have issued it?
+         Issuers that share a key are the same signature check. *)
+      fun expand (c : cert, below) =
+        let
+          val checked = ref []
+          fun signedBy (iss : cert) =
+            case List.find (fn (key, _) => key = #spkiDer iss) (!checked) of
+              SOME (_, ok) => ok
+            | NONE => let val ok = verOk (c, iss)
+                      in checked := (#spkiDer iss, ok) :: !checked; ok end
+          fun rootOk r =
+            if not (isCA r) then (note "issuer is not a CA"; false)
+            else if not (timeOk r) then (note "issuer outside its validity window"; false)
+            else if not (pathLenOk (r, below)) then
+              (note "path length constraint exceeded"; false)
+            else signedBy r
+                 orelse (note "signature does not verify against trusted root"; false)
+          fun issues i =
+            let val iss = Vector.sub (pool, i)
+            in
+              if Array.sub (reached, i) then false
+              else if not (isCA iss) then (note "intermediate is not a CA"; false)
+              else if not (pathLenOk (iss, below)) then
+                (note "path length constraint exceeded"; false)
+              else signedBy iss
+                   orelse (note "signature does not verify against intermediate"; false)
+            end
+        in
+          if not (timeOk c) then
+            (note "certificate outside its validity window"; (false, []))
+          else if selfIssued c andalso isTrustedRoot c then
+            (verOk (c, c)
+             orelse (note "trusted root self-signature does not verify"; false), [])
+          else if List.exists rootOk (issuersOf (c, fn r => r) roots) then (true, [])
+          else
+            let val found = List.filter issues
+                              (issuersOf (c, fn i => Vector.sub (pool, i)) indices)
+            in List.app (fn i => Array.update (reached, i, true)) found; (false, found) end
+        end
+
+      (* Breadth-first by [below]: [now] holds the certificates to expand at
+         this count, [later] those at the next.  An intermediate is reached
+         first at its smallest count, where it can do the most, so each is
+         expanded once. *)
+      fun search ([], [], _) = false
+        | search ([], later, below) = search (List.rev later, [], below + 1)
+        | search (c :: now, later, below) =
+            let
+              val (done, found) = expand (c, below)
+              val (same, next) =
+                List.partition selfIssued (List.map (fn i => Vector.sub (pool, i)) found)
+            in
+              done orelse search (now @ same, List.revAppend (next, later), below)
+            end
     in
-      loop (cert, List.length intermediates + List.length roots + 2)
+      (if search ([cert], [], 0) then ChainOk
+       else ChainError (Option.getOpt (!problem, "no issuer certificate found")))
+      handle TooMuchWork => ChainError "too many signature checks"
     end
 end

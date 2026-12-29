@@ -102,6 +102,11 @@ structure AesBlock : AES_BLOCK =
 struct
   type key = { nr: int, w: Word32.word array }
 
+  exception BadLength of string * int
+
+  fun checkSize (what : string) (want : int) (s : string) : unit =
+    if String.size s = want then () else raise BadLength (what, String.size s)
+
   fun keySize ({nr, ...} : key) = (nr - 6) * 4
 
   fun expandKey (keyBytes : string) (nk : int) : key =
@@ -123,9 +128,16 @@ struct
         (List.tabulate (total - nk, fn i => i + nk))
     in {nr = nr, w = w} end
 
-  fun expand128 k = expandKey k 4
-  fun expand192 k = expandKey k 6
-  fun expand256 k = expandKey k 8
+  fun expand128 k = (checkSize "key" 16 k; expandKey k 4)
+  fun expand192 k = (checkSize "key" 24 k; expandKey k 6)
+  fun expand256 k = (checkSize "key" 32 k; expandKey k 8)
+
+  fun expand k =
+    case String.size k of
+      16 => expand128 k
+    | 24 => expand192 k
+    | 32 => expand256 k
+    | n  => raise BadLength ("key", n)
 
   (* State: 4 columns x 4 rows, stored column-major in a 16-element array *)
   fun blockToState (b : string) : Word8.word array =
@@ -195,6 +207,7 @@ struct
 
   fun encrypt ({nr, w} : key) (blk : string) : string =
     let
+      val () = checkSize "block" 16 blk
       val st = blockToState blk
       val () = addRK st w 0
       val () = List.app (fn r =>
@@ -206,6 +219,7 @@ struct
 
   fun decrypt ({nr, w} : key) (blk : string) : string =
     let
+      val () = checkSize "block" 16 blk
       val st = blockToState blk
       val () = addRK st w nr
       val () = List.app (fn i =>
@@ -217,6 +231,18 @@ struct
     in stateToBlock st end
 end
 
+(* Argument checks shared by the modes. *)
+local
+  fun checkIv (iv : string) : unit =
+    if String.size iv = 16 then ()
+    else raise AesBlock.BadLength ("iv", String.size iv)
+
+  (* ECB and CBC work on whole blocks; padding is the caller's job. *)
+  fun checkBlocks (data : string) : unit =
+    if String.size data mod 16 = 0 then ()
+    else raise AesBlock.BadLength ("input", String.size data)
+in
+
 (* ------------------------------------------------------------------ *)
 (* AES-ECB mode                                                         *)
 (* ------------------------------------------------------------------ *)
@@ -224,17 +250,15 @@ end
 structure AesEcb : AES_MODE =
 struct
   fun encrypt (keyBytes : string) (_ : string) (pt : string) : string =
-    let val key = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                  else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                  else AesBlock.expand256 keyBytes
+    let val key = AesBlock.expand keyBytes
+        val () = checkBlocks pt
         val n = String.size pt div 16
     in String.concat (List.tabulate (n, fn i =>
          AesBlock.encrypt key (String.substring (pt, i*16, 16)))) end
 
   fun decrypt (keyBytes : string) (_ : string) (ct : string) : string =
-    let val key = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                  else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                  else AesBlock.expand256 keyBytes
+    let val key = AesBlock.expand keyBytes
+        val () = checkBlocks ct
         val n = String.size ct div 16
     in String.concat (List.tabulate (n, fn i =>
          AesBlock.decrypt key (String.substring (ct, i*16, 16)))) end
@@ -247,9 +271,9 @@ end
 structure AesCbc : AES_MODE =
 struct
   fun encrypt (keyBytes : string) (iv : string) (pt : string) : string =
-    let val key = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                  else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                  else AesBlock.expand256 keyBytes
+    let val key = AesBlock.expand keyBytes
+        val () = checkIv iv
+        val () = checkBlocks pt
         val n = String.size pt div 16
     in #2 (List.foldl (fn (i, (prev, acc)) =>
          let val blk = String.substring (pt, i*16, 16)
@@ -259,9 +283,9 @@ struct
        (List.tabulate (n, fn i => i))) end
 
   fun decrypt (keyBytes : string) (iv : string) (ct : string) : string =
-    let val key = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                  else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                  else AesBlock.expand256 keyBytes
+    let val key = AesBlock.expand keyBytes
+        val () = checkIv iv
+        val () = checkBlocks ct
         val n = String.size ct div 16
     in #2 (List.foldl (fn (i, (prev, acc)) =>
          let val blk = String.substring (ct, i*16, 16)
@@ -291,9 +315,8 @@ struct
     end
 
   fun xorStream (keyBytes : string) (iv : string) (data : string) : string =
-    let val key = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                  else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                  else AesBlock.expand256 keyBytes
+    let val key = AesBlock.expand keyBytes
+        val ()   = checkIv iv
         val n    = String.size data
         val nblk = (n + 15) div 16
         val buf  = Array.array (n, #"\000")
@@ -314,6 +337,8 @@ struct
 
   fun encrypt k iv pt = xorStream k iv pt
   fun decrypt k iv ct = xorStream k iv ct
+end
+
 end
 
 (* ------------------------------------------------------------------ *)
@@ -368,16 +393,17 @@ struct
             val pad = (16 - n mod 16) mod 16
         in s ^ String.implode (List.tabulate (pad, fn _ => #"\000")) end
 
-      fun le64 n =
-        String.implode (List.tabulate (8, fn i =>
-          Char.chr (Word8.toInt (Word8.andb
-            (Word8.fromInt (IntInf.toInt (IntInf.andb
-              (IntInf.div (IntInf.fromInt n, IntInf.<< (IntInf.fromInt 1, Word.fromInt (56 - i*8))),
-               IntInf.fromInt 255))),
-             0wxff)))))
+      (* 64-bit big-endian bit length of s, computed in IntInf: size * 8 does
+         not fit a 32-bit int from 2^28 bytes on. *)
+      fun bitLen64 s =
+        let val n = IntInf.* (IntInf.fromInt (String.size s), 8)
+        in
+          String.implode (List.tabulate (8, fn i =>
+            Char.chr (IntInf.toInt (IntInf.mod
+              (IntInf.div (n, IntInf.pow (2, 56 - i*8)), 256)))))
+        end
 
-      val data = padTo16 aad ^ padTo16 ct ^
-                 le64 (String.size aad * 8) ^ le64 (String.size ct * 8)
+      val data = padTo16 aad ^ padTo16 ct ^ bitLen64 aad ^ bitLen64 ct
       val nblk = String.size data div 16
     in
       List.foldl (fn (i, y) =>
@@ -399,13 +425,44 @@ struct
       String.implode (List.tabulate (16, fn i => Char.chr (Array.sub (bytes, i))))
     end
 
+  (* Pre-counter block (SP 800-38D section 7.1): a 12-byte IV is used as is
+     with a 32-bit counter of 1, any other non-empty IV is hashed. *)
+  fun preCounter (h : string) (iv : string) : string =
+    case String.size iv of
+      0  => raise AesBlock.BadLength ("iv", 0)
+    | 12 => iv ^ "\000\000\000\001"
+    | _  => ghash h "" iv
+
+  (* CTR keystream whose counter wraps within the low 32 bits. This is not
+     AesCtr, which carries through all 128: a hashed pre-counter block can
+     start anywhere, so the wrap is reachable. *)
+  fun gctr (key : AesBlock.key) (ctr0 : string) (data : string) : string =
+    let
+      val n = String.size data
+      fun go (off, ctr, acc) =
+        if off >= n then String.concat (List.rev acc)
+        else
+          let val sz = Int.min (16, n - off)
+              val chunk = String.substring (data, off, sz)
+          in go (off + sz, incCtr32 ctr,
+                 xorBytes chunk (AesBlock.encrypt key ctr) :: acc)
+          end
+    in go (0, ctr0, []) end
+
+  (* Compare two 16-byte tags without stopping at the first difference. *)
+  fun sameTag (a : string) (b : string) : bool =
+    let
+      fun byte s i = Word8.fromInt (Char.ord (String.sub (s, i)))
+      fun go (i, acc) =
+        if i = 16 then acc
+        else go (i + 1, Word8.orb (acc, Word8.xorb (byte a i, byte b i)))
+    in go (0, 0w0) = 0w0 end
+
   fun seal (keyBytes : string) (iv : string) (aad : string) (pt : string) : string =
-    let val key   = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                    else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                    else AesBlock.expand256 keyBytes
+    let val key   = AesBlock.expand keyBytes
         val h     = AesBlock.encrypt key (String.implode (List.tabulate (16, fn _ => #"\000")))
-        val j0    = iv ^ "\000\000\000\001"
-        val ct    = AesCtr.encrypt keyBytes (incCtr32 j0) pt
+        val j0    = preCounter h iv
+        val ct    = gctr key (incCtr32 j0) pt
         val tag0  = AesBlock.encrypt key j0
         val s     = ghash h aad ct
         val tag   = xorBytes s tag0
@@ -417,16 +474,12 @@ struct
        else let
          val ct  = String.substring (sealed, 0, slen - 16)
          val tag = String.substring (sealed, slen - 16, 16)
-         val key = if String.size keyBytes = 16 then AesBlock.expand128 keyBytes
-                   else if String.size keyBytes = 24 then AesBlock.expand192 keyBytes
-                   else AesBlock.expand256 keyBytes
+         val key = AesBlock.expand keyBytes
          val h    = AesBlock.encrypt key (String.implode (List.tabulate (16, fn _ => #"\000")))
-         val j0   = iv ^ "\000\000\000\001"
+         val j0   = preCounter h iv
          val s    = ghash h aad ct
          val expected = xorBytes s (AesBlock.encrypt key j0)
-         val ok   = List.foldl (fn ((a,b), acc) => acc andalso a = b) true
-                      (ListPair.zip (String.explode expected, String.explode tag))
-       in if ok then SOME (AesCtr.decrypt keyBytes (incCtr32 j0) ct)
+       in if sameTag expected tag then SOME (gctr key (incCtr32 j0) ct)
           else NONE
        end
     end
