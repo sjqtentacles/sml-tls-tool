@@ -16,9 +16,11 @@
      (one char per byte, 0-255), never hex.
    - `seal` returns ciphertext WITH the 16-byte authentication tag APPENDED
      (ciphertext||tag), exactly as the underlying RFC/NIST constructions do.
-   - `open'` takes that same ciphertext||tag, verifies the tag in constant
-     time, and returns `SOME plaintext` on success or `NONE` if authentication
-     fails (tampered ciphertext/tag/aad/nonce) or the input is too short. *)
+   - `open'` takes that same ciphertext||tag, verifies the tag, and
+     returns `SOME plaintext` on success or `NONE` if authentication fails
+     (tampered ciphertext/tag/aad/nonce) or the input is too short. The tag
+     comparison looks at all 16 bytes with no early exit; the ciphers and MACs
+     themselves are not claimed to run in constant time. *)
 
 signature AEAD =
 sig
@@ -27,7 +29,8 @@ sig
                | AesGcm256          (* 256-bit key, 96-bit nonce  *)
 
   (* Raised by `seal`/`open'` when the key or nonce length is wrong for the
-     chosen algorithm (a programming error, distinct from an auth failure). *)
+     chosen algorithm, and by `Poly1305.mac`/`macHex` when the key is not 32
+     bytes (a programming error, distinct from an auth failure). *)
   exception Aead of string
 
   (* The authentication tag length, in bytes, for every algorithm here. = 16 *)
@@ -53,7 +56,8 @@ sig
                   -> string option
 
   (* The standalone Poly1305 one-time authenticator (RFC 8439 section 2.5):
-     `mac key msg` with a 32-byte one-time `key` -> 16-byte tag. *)
+     `mac key msg` with a 32-byte one-time `key` -> 16-byte tag. Raises `Aead`
+     for any other key length. *)
   structure Poly1305 :
   sig
     val mac    : string -> string -> string   (* raw 16-byte tag    *)

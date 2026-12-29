@@ -11,6 +11,9 @@ signature TOKEN =
 sig
   (* sign key payload -> "b64url(payload).b64url(mac)" *)
   val sign   : string -> string -> string
-  (* verify key token -> SOME payload if the signature is valid, else NONE. *)
+  (* verify key token -> SOME payload if the signature is valid, else NONE.
+     Each payload has exactly one valid token per key, the string `sign`
+     returns: padded, standard-alphabet or otherwise re-encoded variants of it
+     are rejected. *)
   val verify : string -> string -> string option
 end

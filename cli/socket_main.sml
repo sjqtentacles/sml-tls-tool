@@ -4,6 +4,9 @@
      bin/socket_shim client HOST PORT
      bin/socket_shim server PORT
 
+   The client needs TLS_TRUST_DER or TLS_INSECURE=1 in the environment; see
+   README.md.
+
    Drives a single TLS handshake through the pure sml-tls state machine
    over a real TCP connection. The X25519 key and randoms are hardcoded
    to deterministic RFC-8448-style zeros for now; this is the foundation
@@ -36,7 +39,8 @@ val () =
                 {port = port, x25519PrivateKey = dummyKey,
                  serverRandom = dummyRnd,
                  cipherSuite = TlsHandshake.suiteTlsAes128GcmSha256}
-              handle e => err ("socket_shim: " ^ exnMessage e);
+              handle SocketShim.Shim m => err ("socket_shim: Shim: " ^ m)
+                   | e => err ("socket_shim: " ^ exnMessage e);
               OS.Process.exit OS.Process.success)
          | NONE => err "bad port")
   | _ => err "usage: socket_shim client HOST PORT | server PORT"

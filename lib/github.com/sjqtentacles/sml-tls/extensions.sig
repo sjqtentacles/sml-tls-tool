@@ -1,7 +1,8 @@
 (* extensions.sig
 
    Pure parse/build of every TLS 1.3 extension body the handshake needs,
-   plus stateless negotiation helpers (RFC 8446 §4.2). No state-machine
+   plus stateless negotiation helpers (RFC 8446 §4.2). An encoder raises
+   `Fail` for a value too long for its length field. No state-machine
    edits: this module knows nothing about `TlsClient`/`TlsServer`.
 
    This is the frozen contract for Track A3 (Phase 2, parallel half).
@@ -71,6 +72,7 @@ sig
   (* ---- supported_versions (§4.2.1) ----
      CH carries a list; SH carries a single selected version. *)
   val encodeSupportedVersionsCH : Word16.word list -> string
+  val decodeSupportedVersionsCH : string -> Word16.word list option
   val decodeSelectedVersionSH   : string -> Word16.word option
 
   (* ---- supported_groups (§4.2.7) ---- *)

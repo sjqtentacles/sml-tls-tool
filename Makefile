@@ -48,6 +48,7 @@ all: $(BIN)/socket_shim $(BIN)/bogo_shim afl-all
 # ---- pure-surface test suite (ByteVec, BogoArgs, RecordFramer, HandshakePump) ----
 PUMP_SRCS := src/recordframer.sig src/recordframer.sml \
              src/handshakepump.sig src/handshakepump.sml \
+             src/testcredentials.sig src/testcredentials.sml \
              $(TLSDIR)/sources.mlb
 TEST_SRCS := src/bytevec.sig src/bytevec.sml src/bogoargs.sig src/bogoargs.sml \
              $(PUMP_SRCS) $(wildcard test/*.sml) $(TEST_MLB)

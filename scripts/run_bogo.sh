@@ -14,6 +14,10 @@
 #
 # Expected to FAIL until J2 (the library is not feature-complete yet).
 #
+# The shim's client checks the server's certificate like bin/socket_shim. The
+# runner's certificates are not trusted here, so client tests need the check
+# turned off: TLS_INSECURE=1 scripts/run_bogo.sh
+#
 # Usage:
 #   scripts/run_bogo.sh                # full default subset
 #   scripts/run_bogo.sh -test=TestBasic # single test

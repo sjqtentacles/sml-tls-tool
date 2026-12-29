@@ -5,6 +5,8 @@ $(SML_LIB)/basis/unsafe.mlb
 ../lib/github.com/sjqtentacles/sml-tls/sources.mlb
 bytevec.sig
 bytevec.sml
+testcredentials.sig
+testcredentials.sml
 recordframer.sig
 recordframer.sml
 handshakepump.sig

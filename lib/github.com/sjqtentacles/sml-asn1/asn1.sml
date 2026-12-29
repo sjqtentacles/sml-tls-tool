@@ -11,7 +11,8 @@
 
    Decoding is strict: it rejects indefinite lengths, non-minimal lengths,
    non-minimal INTEGER / OID encodings, primitive types carrying the
-   constructed bit, high-tag-number form, and any trailing bytes. *)
+   constructed bit, high-tag-number form, nonzero BIT STRING padding, SET
+   elements out of order, ill-formed string contents, and any trailing bytes. *)
 
 structure Asn1 :> ASN1 =
 struct
@@ -22,6 +23,7 @@ struct
     | Int of B.int
     | Bytes of string
     | BitString of string
+    | BitStringPartial of {unused : int, bytes : string}
     | Null
     | Oid of int list
     | Utf8 of string
@@ -50,6 +52,64 @@ struct
   (* one byte (codepoint 0..255) as a 1-char string *)
   fun chr n = String.str (Char.chr n)
   fun byteAt (s, i) = Char.ord (String.sub (s, i))
+
+  (* ---- content rules shared by both directions ---- *)
+
+  (* the PrintableString alphabet (X.680) *)
+  fun checkPrintable s =
+    if CharVector.all (fn c => Char.isAlphaNum c
+                               orelse Char.contains " '()+,-./:=?" c) s
+    then s else raise Asn1 "PrintableString: character not allowed"
+
+  (* well-formed UTF-8: no overlong forms, no surrogates, at most U+10FFFF *)
+  fun checkUtf8 s =
+    let
+      val size = String.size s
+      fun bad () = raise Asn1 "UTF8String: malformed UTF-8"
+      fun within (i, lo, hi) =
+        i < size andalso byteAt (s, i) >= lo andalso byteAt (s, i) <= hi
+      (* the first continuation byte lies in lo..hi, [more] others follow it *)
+      fun multi (i, lo, hi, more) =
+        if within (i + 1, lo, hi)
+           andalso List.all (fn k => within (i + 1 + k, 0x80, 0xBF))
+                            (List.tabulate (more, fn k => k + 1))
+        then loop (i + 2 + more)
+        else bad ()
+      and loop i =
+        if i >= size then s
+        else
+          let val b = byteAt (s, i)
+          in
+            if b < 0x80 then loop (i + 1)
+            else if b < 0xC2 then bad ()
+            else if b < 0xE0 then multi (i, 0x80, 0xBF, 0)
+            else if b = 0xE0 then multi (i, 0xA0, 0xBF, 1)
+            else if b = 0xED then multi (i, 0x80, 0x9F, 1)
+            else if b < 0xF0 then multi (i, 0x80, 0xBF, 1)
+            else if b = 0xF0 then multi (i, 0x90, 0xBF, 2)
+            else if b < 0xF4 then multi (i, 0x80, 0xBF, 2)
+            else if b = 0xF4 then multi (i, 0x80, 0x8F, 2)
+            else bad ()
+          end
+    in loop 0 end
+
+  (* 1..7 unused bits at the end of a nonempty [bytes], all of them zero *)
+  fun checkPartial (unused, bytes) =
+    let val n = String.size bytes
+    in
+      if unused < 1 orelse unused > 7 then raise Asn1 "BIT STRING: bad unused-bit count"
+      else if n = 0 then raise Asn1 "BIT STRING: unused bits in an empty string"
+      else if byteAt (bytes, n - 1) mod Word.toInt (Word.<< (0w1, Word.fromInt unused)) <> 0
+      then raise Asn1 "BIT STRING: nonzero padding bits"
+      else ()
+    end
+
+  (* The largest OID subidentifier handled, 2^31-1: the same on every compiler,
+     whatever the size of the host int. *)
+  val maxSub = 2147483647
+
+  (* Sort key of an identifier octet: class, then tag number. *)
+  fun tagKey id = id div 64 * 32 + id mod 32
 
   (* ================= ENCODE ================= *)
 
@@ -120,6 +180,8 @@ struct
         else if a1 < 0 then raise Asn1 "OID: negative arc"
         else if a0 < 2 andalso a1 >= 40 then raise Asn1 "OID: second arc out of range"
         else if List.exists (fn x => x < 0) rest then raise Asn1 "OID: negative arc"
+        else if a1 > maxSub - 40 * a0 orelse List.exists (fn x => x > maxSub) rest
+        then raise Asn1 "OID: arc too large"
         else
           let val subs = (40 * a0 + a1) :: rest
           in String.concat (List.map chr (List.concat (List.map base128 subs))) end
@@ -131,15 +193,31 @@ struct
     | Int n => tlv (tInt, encodeIntContent n)
     | Bytes s => tlv (tOctet, s)
     | BitString s => tlv (tBits, chr 0 ^ s)
+    | BitStringPartial {unused, bytes} =>
+        (checkPartial (unused, bytes); tlv (tBits, chr unused ^ bytes))
     | Null => tlv (tNull, "")
     | Oid arcs => tlv (tOid, encodeOidContent arcs)
-    | Utf8 s => tlv (tUtf8, s)
-    | PrintableString s => tlv (tPrint, s)
+    | Utf8 s => tlv (tUtf8, checkUtf8 s)
+    | PrintableString s => tlv (tPrint, checkPrintable s)
     | Seq ds => tlv (tSeq + constructedBit, String.concat (List.map encode ds))
     | Set ds => tlv (tSet + constructedBit, String.concat (List.map encode ds))
     | Context (n, d) =>
         if n < 0 orelse n > 30 then raise Asn1 "Context: tag out of range (0..30)"
         else tlv (contextClass + constructedBit + n, encode d)
+
+  (* stable insertion sort of (key, value) pairs *)
+  fun sortBy cmp ds =
+    let
+      fun ins (x, []) = [x]
+        | ins (x, y :: ys) =
+            if cmp (#1 x, #1 y) = LESS then x :: y :: ys else y :: ins (x, ys)
+    in List.map #2 (List.foldl ins [] ds) end
+
+  fun setOf ds =
+    Set (sortBy String.compare (List.map (fn d => (encode d, d)) ds))
+
+  fun setByTag ds =
+    Set (sortBy Int.compare (List.map (fn d => (tagKey (byteAt (encode d, 0)), d)) ds))
 
   (* ================= DECODE ================= *)
 
@@ -159,8 +237,17 @@ struct
           else if byteAt (s, pos + 1) = 0 then raise Asn1 "non-minimal length (leading zero)"
           else
             let
+              val limit = size - (pos + 1 + n)       (* bytes left for contents *)
+              (* compared before multiplying, so acc never overflows *)
               fun loop (i, acc) =
-                if i = n then acc else loop (i + 1, acc * 256 + byteAt (s, pos + 1 + i))
+                if i = n then acc
+                else
+                  let val b = byteAt (s, pos + 1 + i)
+                  in
+                    if b > limit orelse acc > (limit - b) div 256
+                    then raise Asn1 "length exceeds input"
+                    else loop (i + 1, acc * 256 + b)
+                  end
               val len = loop (0, 0)
             in
               if len < 128 then raise Asn1 "non-minimal length (should be short form)"
@@ -202,7 +289,9 @@ struct
           let
             val b = byteAt (s, j)
             val () = if first andalso b = 0x80 then raise Asn1 "non-minimal OID subidentifier" else ()
-            val v' = v * 128 + (b mod 128)
+            val low = b mod 128
+            val () = if v > (maxSub - low) div 128 then raise Asn1 "OID: arc too large" else ()
+            val v' = v * 128 + low
           in
             if b < 0x80 then (v', j + 1) else readSub (j + 1, v', false)
           end
@@ -228,9 +317,33 @@ struct
       val len = String.size s
       val () = if len = 0 then raise Asn1 "empty BIT STRING" else ()
       val unused = byteAt (s, 0)
-      val () = if unused > 7 then raise Asn1 "BIT STRING: bad unused-bit count" else ()
+      val bytes = String.extract (s, 1, NONE)
     in
-      String.extract (s, 1, NONE)
+      if unused = 0 then BitString bytes
+      else ( checkPartial (unused, bytes)
+           ; BitStringPartial {unused = unused, bytes = bytes} )
+    end
+
+  (* ---- SET ordering ----
+     DER sorts a SET by tag and a SET OF by encoding (X.690 10.3, 11.6).  The
+     two look alike on the wire, so either order is accepted, but the elements
+     of [s] between [pos] and [stop], already parsed, must follow one of them
+     throughout. *)
+  fun checkSetOrder (s, pos, stop) =
+    let
+      fun elements p =
+        if p = stop then []
+        else
+          let val (len, cstart) = readLen (s, p + 1)
+          in Substring.substring (s, p, cstart + len - p) :: elements (cstart + len) end
+      val elems = elements pos
+      fun ascending ok (x :: (rest as y :: _)) = ok (x, y) andalso ascending ok rest
+        | ascending _ _ = true
+      fun tag e = tagKey (Char.ord (Substring.sub (e, 0)))
+    in
+      if ascending (fn (x, y) => Substring.compare (x, y) <> GREATER) elems
+         orelse ascending (fn (x, y) => tag x < tag y) elems
+      then () else raise Asn1 "SET elements out of order"
     end
 
   (* recursive descent over [s]; returns (value, posAfterValue) *)
@@ -259,19 +372,21 @@ struct
                    | 0xFF => (Bool true, cend)
                    | _ => raise Asn1 "BOOLEAN value not 0x00/0xFF" )
           else if tagnum = tInt then (prim (); (Int (decodeIntContent content), cend))
-          else if tagnum = tBits then (prim (); (BitString (decodeBitString content), cend))
+          else if tagnum = tBits then (prim (); (decodeBitString content, cend))
           else if tagnum = tOctet then (prim (); (Bytes content, cend))
           else if tagnum = tNull then
             (prim (); if len <> 0 then raise Asn1 "NULL length" else (Null, cend))
           else if tagnum = tOid then (prim (); (Oid (decodeOidContent content), cend))
-          else if tagnum = tUtf8 then (prim (); (Utf8 content, cend))
-          else if tagnum = tPrint then (prim (); (PrintableString content, cend))
+          else if tagnum = tUtf8 then (prim (); (Utf8 (checkUtf8 content), cend))
+          else if tagnum = tPrint then (prim (); (PrintableString (checkPrintable content), cend))
           else if tagnum = tSeq then
             if not constructed then raise Asn1 "SEQUENCE must be constructed"
             else (Seq (parseMany (s, cstart, cend)), cend)
           else if tagnum = tSet then
             if not constructed then raise Asn1 "SET must be constructed"
-            else (Set (parseMany (s, cstart, cend)), cend)
+            else
+              let val ds = parseMany (s, cstart, cend)
+              in checkSetOrder (s, cstart, cend); (Set ds, cend) end
           else raise Asn1 "unsupported universal tag"
       | 2 (* context-specific *) =>
           if not constructed then raise Asn1 "context tag must be constructed (explicit)"

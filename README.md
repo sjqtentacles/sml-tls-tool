@@ -27,6 +27,7 @@ sml-tls-tool/
     recordframer.sig/sml     pure: TCP byte stream -> whole TLS records
     handshakepump.sig/sml    pure: feeds received bytes to TlsClient/TlsServer
     bogo_shim.sig/sml        BoringSSL BoGo runner shim
+    testcredentials.sig/sml  public test certificate for localhost, and its key
   cli/
     socket_shim.mlb          MLB for the socket driver CLI
     socket_main.sml          CLI entry: `socket_shim client HOST PORT | server PORT`
@@ -95,7 +96,7 @@ deterministic here is the transport-adjacent code this tool owns:
 - **`src/handshakepump.sig`/`.sml`** — driving a handshake from bytes that
   arrive in arbitrary pieces.
 
-`test/test.sml` (90 assertions) exercises them — round-trips
+`test/test.sml` (97 assertions) exercises them — round-trips
 over all 256 byte values, the `-port` range,
 every recognised flag alone and in combination, unrecognised-flag
 stashing and reporting, and a client and a server handshaking in memory over streams cut
@@ -107,15 +108,31 @@ every other repo in the fleet (`make all-tests`).
 ### 1. Socket shim (foundation for all differential testing)
 
 ```
-./bin/socket_shim client 127.0.0.1 4433
 ./bin/socket_shim server 4433
+TLS_TRUST_DER=test/credentials/cert.der ./bin/socket_shim client localhost 4433
 ```
 
 Drives a single TLS 1.3 handshake through the pure `TlsClient` /
 `TlsServer` state machine over a real TCP connection. The X25519 key
 and randoms are deterministic zeros for now; this is the transport
-foundation. The two commands above complete a handshake with each other. The
-exit status is 0 only when the handshake completes.
+foundation. The two commands above, in two terminals, complete a handshake with
+each other. The exit status is 0 only when the handshake completes.
+
+The server always presents the self-signed certificate for `localhost` in
+`test/credentials/`. Its key is public, so trust it only in local tests.
+
+The client checks the server's certificate and is set up by the environment:
+
+| Variable        | Meaning                                                        |
+|-----------------|----------------------------------------------------------------|
+| `TLS_TRUST_DER` | file with the trusted certificate, in DER                      |
+| `TLS_INSECURE`  | `1`: accept any server; a warning on stderr says so            |
+| `TLS_SNI`       | name to ask for and to check, instead of HOST                  |
+| `TLS_NOW`       | Unix time to check validity at, instead of the clock           |
+| `TLS_DEBUG`     | print progress on stderr                                       |
+
+One of `TLS_TRUST_DER` and `TLS_INSECURE=1` is required. Only DNS names are
+checked, so to reach a server by its IP address set `TLS_SNI` to its name.
 
 ### 2. BoringSSL BoGo
 
@@ -129,6 +146,9 @@ The script:
 2. Clones BoringSSL to `vendor/boringssl/` if missing.
 3. Builds the BoGo runner (`ssl/test/runner`).
 4. Runs the runner against our shim on a loopback port.
+
+The client checks certificates as above, and the runner's are not trusted:
+run client tests with `TLS_INSECURE=1 scripts/run_bogo.sh`.
 
 The runner owns the listening socket, so the shim connects to `-port` in both
 roles and first writes its `-shim-id`. `-ipv6` is not supported.
@@ -161,7 +181,8 @@ scripts/run_openssl_diff.sh client                      # our client vs openssl 
 scripts/run_openssl_diff.sh server                      # our server vs openssl s_client
 ```
 
-Captures both transcripts and reports divergences. The pure sml-tls
+Both sides check the certificate in `test/credentials/`. Prints both logs and
+exits with status 1 when a handshake fails. The pure sml-tls
 library is deterministic; any divergence from OpenSSL is a library
 bug to capture as a regression at J2.
 

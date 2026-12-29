@@ -12,6 +12,7 @@ sig
   (* URL-safe alphabet ('-' '_'), no padding. *)
   val encodeUrl : string -> string
   (* Decode standard or URL-safe Base64 (padding optional). NONE on a stray
-     character or a structurally invalid length. *)
+     character, a structurally invalid length, or misplaced padding: '=' may
+     only be the one or two characters that complete the last group of four. *)
   val decode    : string -> string option
 end

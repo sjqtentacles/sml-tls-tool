@@ -23,8 +23,8 @@
 
 val dummyState =
   TlsRecordProtect.init
-    {key = String.implode (List.tabulate (16, fn _ => #"\000")),
-     iv  = String.implode (List.tabulate (12, fn _ => #"\000"))}
+    {key = Secret.fromString (String.implode (List.tabulate (16, fn _ => #"\000"))),
+     iv  = Secret.fromString (String.implode (List.tabulate (12, fn _ => #"\000")))}
 
 fun decode s =
   TlsRecordProtect.unprotect {state = dummyState, record = s}

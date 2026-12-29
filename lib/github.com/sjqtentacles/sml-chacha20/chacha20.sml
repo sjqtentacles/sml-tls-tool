@@ -3,10 +3,18 @@
    Reference: RFC 8439. *)
 
 (* ------------------------------------------------------------------ *)
-(* Shared utilities                                                     *)
+(* Shared utilities, local to this file                                 *)
 (* ------------------------------------------------------------------ *)
 
 local
+  exception Length of string
+
+  (* Raise Length unless `s` is exactly `n` bytes long. *)
+  fun checkLen (what : string) (n : int) (s : string) : unit =
+    if String.size s = n then ()
+    else raise Length (what ^ " must be " ^ Int.toString n ^ " bytes, got "
+                          ^ Int.toString (String.size s))
+
   fun getLE32 (s : string) (off : int) : Word32.word =
     Word32.orb (Word32.orb (Word32.orb
       (Word32.fromInt (Char.ord (String.sub (s, off))),
@@ -30,21 +38,20 @@ local
        (List.tabulate (String.size s, fn i => i)))
     end
 
+  (* Compares every byte and tests the accumulated difference once, so the
+     work done does not depend on where the strings differ. (The compiler and
+     garbage collector give no hard constant-time guarantee.) *)
   fun constantEq (a : string) (b : string) : bool =
-    if String.size a <> String.size b then false
-    else List.foldl
-      (fn ((ca, cb), acc) => acc andalso ca = cb)
-      true
-      (ListPair.zip (String.explode a, String.explode b))
-    (* Note: not truly constant-time in all SML implementations, but
-       correct for all inputs. *)
+    let
+      val n = String.size a
+      fun byte (s, i) = Word8.fromInt (Char.ord (String.sub (s, i)))
+      fun go (i, acc) =
+        if i = n then acc
+        else go (i + 1, Word8.orb (acc, Word8.xorb (byte (a, i), byte (b, i))))
+    in
+      n = String.size b andalso go (0, 0w0) = 0w0
+    end
 in
-  val getLE32    = getLE32
-  val putLE32    = putLE32
-  val rotl32     = rotl32
-  val bytesToHex = bytesToHex
-  val constantEq = constantEq
-end
 
 (* ------------------------------------------------------------------ *)
 (* ChaCha20                                                             *)
@@ -52,6 +59,8 @@ end
 
 structure ChaCha20 : CHACHA20 =
 struct
+  exception Length = Length
+
   (* "expa", "nd 3", "2-by", "te k" *)
   val sigma0 = 0wx61707865 : Word32.word
   val sigma1 = 0wx3320646e : Word32.word
@@ -71,6 +80,8 @@ struct
 
   fun block (key : string) (nonce : string) (counter : Word32.word) : string =
     let
+      val () = checkLen "key" 32 key
+      val () = checkLen "nonce" 12 nonce
       val init = Array.fromList
         [ sigma0, sigma1, sigma2, sigma3
         , getLE32 key 0,  getLE32 key 4,  getLE32 key 8,  getLE32 key 12
@@ -101,6 +112,9 @@ struct
   fun xorStream (key : string) (nonce : string) (msg : string)
                 (startCtr : Word32.word) : string =
     let
+      (* checked here too: an empty message never reaches `block` *)
+      val () = checkLen "key" 32 key
+      val () = checkLen "nonce" 12 nonce
       val mlen = String.size msg
       val buf  = Array.array (mlen, #"\000")
       val nblk = mlen div 64
@@ -145,6 +159,8 @@ end
 
 structure Poly1305 : POLY1305 =
 struct
+  exception Length = Length
+
   val p : IntInf.int =
     IntInf.- (IntInf.<< (IntInf.fromInt 1, 0w130), IntInf.fromInt 5)
 
@@ -173,6 +189,7 @@ struct
 
   fun mac (key : string) (msg : string) : string =
     let
+      val () = checkLen "Poly1305 key" 32 key
       val r   = clamp (fromLE16 key 0)
       val s   = fromLE16 key 16
       val mask128 = IntInf.- (IntInf.<< (IntInf.fromInt 1, 0w128), IntInf.fromInt 1)
@@ -205,6 +222,8 @@ end
 
 structure ChaCha20Poly1305 : CHACHA20_POLY1305 =
 struct
+  exception Length = Length
+
   fun pad16 n =
     String.implode (List.tabulate ((16 - n mod 16) mod 16, fn _ => #"\000"))
 
@@ -234,7 +253,11 @@ struct
 
   fun open' (key : string) (nonce : string) (aad : string) (sealed : string)
       : string option =
-    let val slen = String.size sealed
+    let
+      (* checked first, so that NONE only ever means "not authentic" *)
+      val () = checkLen "key" 32 key
+      val () = checkLen "nonce" 12 nonce
+      val slen = String.size sealed
     in if slen < 16 then NONE
        else
          let
@@ -255,10 +278,14 @@ end
 
 structure XChaCha20Poly1305 =
 struct
+  exception Length = Length
+
   (* HChaCha20: apply 20 rounds but return words 0-3 and 12-15
      (no addition with initial state) as a 32-byte subkey. *)
   fun hchacha20 (key : string) (nonce16 : string) : string =
     let
+      val () = checkLen "key" 32 key
+      val () = checkLen "nonce" 16 nonce16
       val init = Array.fromList
         [ 0wx61707865, 0wx3320646e, 0wx79622d32, 0wx6b206574
         , getLE32 key 0,  getLE32 key 4,  getLE32 key 8,  getLE32 key 12
@@ -299,6 +326,7 @@ struct
 
   fun sub (key : string) (nonce24 : string) : string * string =
     let
+      val () = checkLen "nonce" 24 nonce24
       val subkey = hchacha20 key (String.substring (nonce24, 0, 16))
       val n12    = "\000\000\000\000" ^ String.substring (nonce24, 16, 8)
     in
@@ -313,3 +341,5 @@ struct
     let val (k2, n2) = sub key nonce
     in ChaCha20Poly1305.open' k2 n2 aad sealed end
 end
+
+end (* local *)

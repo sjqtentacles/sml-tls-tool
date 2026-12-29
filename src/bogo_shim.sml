@@ -80,7 +80,8 @@ struct
        OS.Process.exit OS.Process.success)
       handle e =>
         (TextIO.output (TextIO.stdErr,
-           "bogo-shim: " ^ exnMessage e ^ "\n");
+           "bogo-shim: " ^ (case e of SocketShim.Shim m => m | _ => exnMessage e)
+           ^ "\n");
          OS.Process.exit OS.Process.failure)
     end
 end

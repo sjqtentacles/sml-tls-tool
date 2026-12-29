@@ -5,7 +5,7 @@
    Philosophy
    ----------
    This library implements the TLS 1.3 protocol *logic* with no network I/O
-   and no global state. The caller owns the transport: it feeds bytes received
+   and no global state except the server's ticket store. The caller owns the transport: it feeds bytes received
    from the peer to `TlsClient.step` / `TlsServer.step`, receives back the
    bytes to send (if any) and the updated state, and is responsible for
    actually putting them on the wire. This makes the handshake fully
@@ -63,7 +63,10 @@ sig
   (* Encode/decode the on-the-wire record header + body. `encodePlaintext`
      produces the 5-byte header (type, version, length) followed by the
      fragment; `decodePlaintext` is its inverse and returns `NONE` on a
-     truncated header, a bad length, or an unknown content type. *)
+     truncated header, a bad length (over 2^14; `decodeCiphertext` takes any
+     length), or an unknown content type. Encoding raises `Tls`
+     if the fragment does not fit the 2-byte length. *)
+  exception Tls of string
   val encodePlaintext : tlsPlaintext -> string
   val decodePlaintext : string -> (tlsPlaintext * string) option
       (* The second element of the result is any trailing bytes after the
@@ -71,6 +74,11 @@ sig
 
   val encodeCiphertext : tlsCiphertext -> string
   val decodeCiphertext : string -> (tlsCiphertext * string) option
+
+  (* When decoding gives NONE: true iff the input is only incomplete, i.e. a
+     record cut short that more bytes could complete; false iff it is
+     malformed. *)
+  val needsMore : string -> bool
 end
 
 signature TLS_ALERT =
@@ -146,14 +154,22 @@ sig
      is computed over these wire-form messages. *)
   type handshakeMessage = {msgType : handshakeType, body : string}
 
+  (* Raised by the encoders in this structure for a value that does not fit
+     its length field, and for an empty ticket. *)
+  exception Tls of string
+
   val encodeMessage : handshakeMessage -> string
   val decodeMessage : string -> (handshakeMessage * string) option
+  (* When `decodeMessage` gives NONE: true iff the input is only incomplete,
+     false iff its message type is unknown. *)
+  val needsMore : string -> bool
 
   (* ---- Extension framing (§4.2) ----
      An extension on the wire is a 2-byte type, a 2-byte length, and that
      many bytes of data. The helpers below encode/decode a list of
      (extensionType, data) pairs as the extension block of a ClientHello /
-     ServerHello / EncryptedExtensions. *)
+     ServerHello / EncryptedExtensions. The input of `decodeExtensions` must
+     be exactly one block, with nothing after it. *)
   type extension = {extType : Word16.word, data : string}
 
   val encodeExtensions : extension list -> string
@@ -250,6 +266,7 @@ sig
     extensions       : extension list
   }
 
+  (* The ticket must be non-empty (opaque ticket<1..2^16-1>). *)
   val encodeNewSessionTicket : newSessionTicket -> string
   val decodeNewSessionTicket : string -> newSessionTicket option
 
@@ -368,6 +385,15 @@ sig
                   handshakeTranscript : string,
                   applicationTranscript : string} -> keySchedule
 
+  (* As `schedule`, but seeds the Early-Secret with a resumption `psk`
+     (rather than a zero PSK) for a psk_dhe_ke resumption handshake
+     (RFC 8446 §2.2 / §4.2.11). With `psk = zeros` it is identical to
+     `schedule`. *)
+  val schedulePsk : {psk : string,
+                     dhe : string,
+                     handshakeTranscript : string,
+                     applicationTranscript : string} -> keySchedule
+
   (* The 64-byte "finished" input content string prefix used in
      CertificateVerify (§4.4.3): 64 space characters. *)
   val certificateVerifyPrefix : string
@@ -472,19 +498,39 @@ sig
 
   (* Start a handshake: builds and encodes a ClientHello, returns the new
      state (ClientHelloSent) and the wire bytes to send (a single
-     TLSPlaintext record containing the ClientHello handshake message). *)
+     TLSPlaintext record containing the ClientHello handshake message).
+
+     The server must present a certificate chain leading to `trustStore`
+     (with an empty `trustStore` every server is refused) and prove
+     possession of its key.
+
+     TLS_AES_256_GCM_SHA384 is dropped from `cipherSuites`: the key schedule
+     is SHA-256 only. Schemes this client cannot verify are dropped from
+     `sigAlgs`, and `sigAlgs = []` means all it can: rsa_pss_rsae_sha256
+     (0x0804), and for certificate signatures rsa_pkcs1_sha256 (0x0401) and
+     rsa_pkcs1_sha512 (0x0601). Raises `Tls` if no supported suite is left,
+     or no rsa_pss_rsae_sha256. *)
   val startHandshake : clientConfig -> clientState * string
+
+  (* The same without checking the certificate chain: any server, or anyone
+     in between, is accepted. The server still has to sign with the key of
+     the certificate it presents. For tests and experiments only. *)
+  val startHandshakeInsecure : clientConfig -> clientState * string
 
   (* Feed received wire bytes to the client. The bytes are a sequence of
      TLS records: the ServerHello arrives as a plaintext Handshake record,
      and everything after it arrives as encrypted ApplicationData records
      which the state machine decrypts internally using the traffic keys
-     derived from the ServerHello. Returns the updated state and the wire
-     bytes to send (encrypted records: the client Finished, application
-     data, KeyUpdate responses, etc.). On a protocol violation the state
+     derived from the ServerHello. The input may be split anywhere: an
+     incomplete record or handshake message is kept for the next call.
+     Returns the updated state and the wire
+     bytes to send (encrypted records: the client Finished, KeyUpdate
+     responses, etc.). Received application data is decrypted and dropped.
+     On a protocol violation the state
      transitions to a terminal Error state carrying the fatal alert, and
-     the returned bytes are a single encrypted Alert record (or plaintext
-     alert if no traffic key is established yet). *)
+     the last returned record is an encrypted Alert (or plaintext
+     alert if no traffic key is established yet). A fatal alert from the
+     server also ends the connection; nothing is sent back. *)
   val step : clientState * string -> clientState * string list
 
   (* Send application data under the current client application-traffic
@@ -507,11 +553,34 @@ sig
   val transcript : clientState -> string
   val isConnected : clientState -> bool
   (* True once the server's CertificateVerify signature has been verified
-     against the leaf certificate's public key. Remains false for legacy
-     empty-signature handshakes where CV verification is skipped. *)
+     against the leaf certificate's public key. *)
   val certVerified : clientState -> bool
-  (* The fatal alert description byte that terminated the connection, if any. *)
+  (* The fatal alert description byte that terminated the connection, sent or
+     received, if any. *)
   val error : clientState -> Word8.word option
+
+  (* Track 1b: best-effort secure wipe of all secret material held by the
+     state -- the client X25519 private key, the ECDHE shared secret, every
+     handshake/application traffic secret, and the derived (key,iv) traffic
+     keys. Returns a new state with those fields overwritten by zeros,
+     wiping the scratch buffers via SecureZero (sodium_memzero in the FFI
+     build, a portable Word8Array wipe otherwise).
+
+     HONEST CAVEAT: SML strings are immutable and the GC may have already
+     copied these secrets elsewhere; this zeros the buffers we control and
+     the returned state, but cannot guarantee no copy of the original
+     bytes survives in the heap. Callers should drop the old state. *)
+  val zeroize : clientState -> clientState
+
+  (* The client's long-term key material lives in `clientConfig` (the X25519
+     and optional P-256 private keys), not the per-connection state, so it is
+     wiped separately: returns a config with those private-key fields
+     overwritten by zeros. Same immutability caveat as `zeroize`. *)
+  val zeroizeConfig : clientConfig -> clientConfig
+
+  (* Test-only accessor: every secret byte string the state holds, so a
+     test can assert they are all zero after `zeroize`. *)
+  val secretsForTest : clientState -> string list
 end
 
 signature TLS_SERVER =
@@ -529,7 +598,7 @@ sig
     p256PrivateKey    : string option,
     serverRandom      : string,
     cipherSuite       : Word16.word,
-    legacySessionId   : string,        (* echoed from ClientHello      *)
+    legacySessionId   : string,        (* unused: the ClientHello's is echoed *)
     extensions        : extension list,
     certChain         : string list,   (* leaf-first DER               *)
     rsaPrivateKeyDer  : string,        (* PKCS#8 DER, for CertVerify   *)
@@ -542,7 +611,9 @@ sig
 
   (* Begin processing an incoming ClientHello. `string` is the ClientHello
      *body* (already extracted from its handshake header by the caller).
-     Returns the new state (ClientHelloReceived) with nothing to send yet. *)
+     Returns the new state (ClientHelloReceived) with nothing to send yet.
+     A body that does not decode is answered by `produceServerHello` or
+     `produceHelloRetryRequest`: an error state and a decode_error Alert. *)
   val receiveClientHello : string -> serverState
 
   (* Emit a HelloRetryRequest (RFC 8446 §4.1.4) that forces the client to
@@ -556,27 +627,35 @@ sig
 
   (* Process ClientHello2 (its body, no handshake header) received after a
      HelloRetryRequest: append it to the synthetic-substituted transcript
-     and adopt it as the active ClientHello. *)
+     and adopt it as the active ClientHello. A malformed one is treated as
+     in `receiveClientHello`. *)
   val receiveSecondClientHello : serverState * string -> serverState
 
   (* Emit the ServerHello (a single plaintext Handshake record) and derive
-     the handshake-traffic keys. *)
+     the handshake-traffic keys. A ClientHello that cannot be answered (no
+     TLS 1.3, our cipher suite, group or signature scheme not offered, a bad
+     key share, ...) gives an error state and a fatal Alert record instead. *)
   val produceServerHello : serverState * serverConfig -> serverState * string
 
   (* Emit the encrypted server handshake flight: EncryptedExtensions,
      Certificate, CertificateVerify, Finished -- all under the server
      handshake-traffic key. Returns the concatenated encrypted records and
-     the state with application-traffic keys derived. *)
+     the state with application-traffic keys derived. Without a usable
+     `certChain` and `rsaPrivateKeyDer` (not needed when resuming from a PSK)
+     it returns an error state and an internal_error Alert record. A state
+     already in error is returned unchanged with "". *)
   val produceServerFlight : serverState * serverConfig -> serverState * string
 
   (* Emit a NewSessionTicket (under the server application-traffic key).
-     `nstBody` is the wire-form NewSessionTicket message body. *)
+     `nstBody` is the wire-form NewSessionTicket message body; raises `Tls`
+     if it does not decode. *)
   val produceNewSessionTicket : serverState * serverConfig * string
                                 -> serverState * string
 
   (* Feed received wire bytes (encrypted records) to the server. Returns
      the updated state and bytes to send. Handles the client Finished,
-     application data, and KeyUpdate. *)
+     application data (decrypted and dropped), and KeyUpdate. The input may
+     be split anywhere, as for the client. *)
   val step : serverState * string -> serverState * string list
 
   val negotiatedCipherSuite : serverState -> Word16.word option
@@ -587,6 +666,45 @@ sig
   val transcript : serverState -> string
   val isConnected : serverState -> bool
   val error : serverState -> Word8.word option
+
+  (* Track 1b: best-effort secure wipe of secret material in the state --
+     the server X25519 private key, the ECDHE shared secret, every
+     handshake/application traffic secret, and the derived (key,iv) traffic
+     keys. Returns a new state with those fields zeroed. Same immutability
+     caveat as TlsClient.zeroize. *)
+  val zeroize : serverState -> serverState
+
+  (* The server's long-term RSA private key lives in `serverConfig`
+     (`rsaPrivateKeyDer`), not the per-connection state, so it is wiped
+     separately: returns a config with `rsaPrivateKeyDer` overwritten by
+     zeros. Same immutability caveat. *)
+  val zeroizeConfig : serverConfig -> serverConfig
+
+  (* Test-only accessor: every secret byte string the state holds. *)
+  val secretsForTest : serverState -> string list
+
+  (* ---- PSK resumption (Track 1c, RFC 8446 §4.2.11 / §7.1) ----
+     The server keeps an in-memory ticket store mapping a ticket's opaque
+     identity bytes to the resumption PSK derived from it.
+     `produceNewSessionTicket` registers an entry; `produceServerHello`
+     consults the store, verifies the binder, and on success runs the PSK
+     key schedule (selected_identity echoed in the ServerHello). A ticket is
+     used only from the config's `now` at issue until its lifetime (at most 7
+     days) is over, and only with the `certChain` it was issued under. The
+     newest 1024 tickets are kept.
+
+     The store is shared by all connections, and `zeroize` on one leaves it
+     alone: `clearTicketStore` wipes and empties it.
+     `lookupTicket id` returns the registered resumption PSK for `id`, expired
+     or not. *)
+  val clearTicketStore : unit -> unit
+  val lookupTicket : string -> string option
+
+  (* Test-only hooks for the zeroize suite: seed a resumption PSK directly and
+     read the CURRENT live bytes of every stored PSK (so a test can observe
+     them wiped after `clearTicketStore`). *)
+  val storeTicketForTest : string * string -> unit
+  val ticketStoreSecretsForTest : unit -> string list
 end
 
 signature TLS =

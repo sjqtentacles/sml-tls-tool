@@ -59,15 +59,21 @@ struct
 
   fun decode s =
     let
-      (* Drop padding; collect 6-bit values, rejecting strays. *)
-      val raw = List.filter (fn c => c <> #"=") (String.explode s)
+      (* Split off the trailing '=' run. It may be absent; otherwise it is one
+         or two characters that complete the last group of four. A '=' further
+         in is left for `collect` to reject as a stray. *)
+      val (body, padding) =
+        Substring.splitr (fn c => c = #"=") (Substring.full s)
+      val npad = Substring.size padding
+      val padOk = npad = 0 orelse (npad <= 2 andalso String.size s mod 4 = 0)
+      val raw = Substring.explode body
       fun collect cs acc =
         case cs of
             [] => SOME (List.rev acc)
           | c :: rest =>
               (case deval c of SOME v => collect rest (v :: acc) | NONE => NONE)
     in
-      case collect raw [] of
+      case (if padOk then collect raw [] else NONE) of
           NONE => NONE
         | SOME vals =>
             let

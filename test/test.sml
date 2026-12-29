@@ -214,12 +214,13 @@ struct
   val clientConfig : TlsClient.clientConfig =
     { x25519PrivateKey = key, p256PrivateKey = NONE, clientRandom = random
     , legacySessionId = "", cipherSuites = [TlsHandshake.suiteTlsAes128GcmSha256]
-    , extensions = [], serverName = "localhost", trustStore = [], now = 0
-    , sigAlgs = [TlsHandshake.sigRsaPssRsaSha256] }
+    , extensions = [], serverName = "localhost"
+    , trustStore = [TestCredentials.certificateDer], now = 1800000000, sigAlgs = [] }
   fun serverConfig certChain : TlsServer.serverConfig =
     { x25519PrivateKey = key, p256PrivateKey = NONE, serverRandom = random
     , cipherSuite = TlsHandshake.suiteTlsAes128GcmSha256, legacySessionId = ""
-    , extensions = [], certChain = certChain, rsaPrivateKeyDer = ""
+    , extensions = [], certChain = certChain
+    , rsaPrivateKeyDer = TestCredentials.privateKeyDer
     , sigAlg = TlsHandshake.sigRsaPssRsaSha256, now = 0, sigAlgs = [] }
 
   fun chunks n s =
@@ -242,9 +243,9 @@ struct
     in go (cs, side, [], HandshakePump.NeedMore) end
 
   (* Run a whole handshake with every stream cut into [n]-octet chunks. *)
-  fun handshake (certChain, n) =
+  val chain = [TestCredentials.certificateDer]
+  fun handshakeFrom (client, hello) (certChain, n) =
     let
-      val (client, hello) = HandshakePump.startClient clientConfig
       val (server, flight, s1) =
         feedAll HandshakePump.feedServer
           (HandshakePump.startServer (serverConfig certChain), chunks n hello)
@@ -252,18 +253,19 @@ struct
         feedAll HandshakePump.feedClient (client, chunks n flight)
       val (_, _, s2) = feedAll HandshakePump.feedServer (server, chunks n finished)
     in [show s1, show c1, show s2] end
+  fun handshake args = handshakeFrom (HandshakePump.startClient clientConfig) args
 
   fun runPump () =
     let
       val () = section "HandshakePump"
       val both = ["NeedMore", "Done", "Done"]
-      val () = checkStringList "both sides connect, whole flights" (both, handshake ([], 65536))
-      val () = checkStringList "one octet at a time" (both, handshake ([], 1))
-      val () = checkStringList "3-octet chunks" (both, handshake ([], 3))
-      val () = checkStringList "100-octet chunks" (both, handshake ([], 100))
+      val () = checkStringList "both sides connect, whole flights" (both, handshake (chain, 65536))
+      val () = checkStringList "one octet at a time" (both, handshake (chain, 1))
+      val () = checkStringList "3-octet chunks" (both, handshake (chain, 3))
+      val () = checkStringList "100-octet chunks" (both, handshake (chain, 100))
 
       val (client, hello) = HandshakePump.startClient clientConfig
-      val start = HandshakePump.startServer (serverConfig [])
+      val start = HandshakePump.startServer (serverConfig chain)
       val (server, flight, _) = feedAll HandshakePump.feedServer (start, [hello])
       val records = #1 (RecordFramer.feed (RecordFramer.empty, flight))
       val () = checkInt "the server answers with ServerHello and four more records"
@@ -293,7 +295,7 @@ struct
         { x25519PrivateKey = key, p256PrivateKey = SOME (CharVector.tabulate (32, fn _ => #"\001"))
         , clientRandom = random, legacySessionId = ""
         , cipherSuites = [TlsHandshake.suiteTlsAes128GcmSha256], extensions = []
-        , serverName = "localhost", trustStore = [], now = 0
+        , serverName = "localhost", trustStore = chain, now = 1800000000
         , sigAlgs = [TlsHandshake.sigRsaPssRsaSha256] }
       fun retried cs =
         let val (_, out, last) = feedAll HandshakePump.feedClient (p256Client, cs)
@@ -320,6 +322,46 @@ struct
            String.concat (List.tabulate (200, fn _ => ccs)))))
     in () end
 
+  fun runCertificates () =
+    let
+      val () = section "Certificates"
+      fun file name =
+        let
+          val ins = BinIO.openIn ("test/credentials/" ^ name)
+          val s = ByteVec.fromVec (BinIO.inputAll ins)
+          val () = BinIO.closeIn ins
+        in s end
+      fun fromPem name = List.map #der (Pem.decode (file name))
+      val () = checkStringList "the built-in certificate is test/credentials/cert.*"
+        ([file "cert.der", file "cert.der"], TestCredentials.certificateDer :: fromPem "cert.pem")
+      val () = checkStringList "the built-in key is test/credentials/key.pem"
+        ([TestCredentials.privateKeyDer], fromPem "key.pem")
+
+      fun with' {trust, name} : TlsClient.clientConfig =
+        { x25519PrivateKey = key, p256PrivateKey = NONE, clientRandom = random
+        , legacySessionId = "", cipherSuites = [TlsHandshake.suiteTlsAes128GcmSha256]
+        , extensions = [], serverName = name, trustStore = trust
+        , now = 1800000000, sigAlgs = [] }
+      fun client start cfg = List.nth (handshakeFrom (start (with' cfg)) (chain, 65536), 1)
+      val () = checkString "no trusted certificate: unknown_ca"
+        ("Failed client error alert=30",
+         client HandshakePump.startClient {trust = [], name = "localhost"})
+      val () = checkString "another name: unrecognized_name"
+        ("Failed client error alert=70",
+         client HandshakePump.startClient {trust = chain, name = "example.com"})
+      val () = checkString "the insecure client accepts both"
+        ("Done", client HandshakePump.startClientInsecure {trust = [], name = "example.com"})
+
+      (* A server that cannot answer says so at once, with an alert. *)
+      val (_, hello) = HandshakePump.startClient clientConfig
+      val (_, out, last) = feedAll HandshakePump.feedServer
+        (HandshakePump.startServer (serverConfig []), [hello])
+      val () = checkString "a server without a certificate fails with internal_error"
+        ("Failed server error alert=50", show last)
+      val () = checkBool "and sends more than its ServerHello"
+        (true, List.length (#1 (RecordFramer.feed (RecordFramer.empty, out))) = 2)
+    in () end
+
   fun run () =
     ( runByteVec ()
     ; runParseVersion ()
@@ -329,6 +371,7 @@ struct
     ; runShimId ()
     ; runFramer ()
     ; runPump ()
+    ; runCertificates ()
     ; Harness.run ()
     )
 end

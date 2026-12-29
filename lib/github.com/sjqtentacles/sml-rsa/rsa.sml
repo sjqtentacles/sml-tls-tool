@@ -92,12 +92,16 @@ struct
         else loop (i + 1, B.add (B.mul (acc, b256), B.fromInt (ordOf (s, i))))
     in loop (0, zero) end
 
-  (* bit length of n >= 0 *)
+  (* bit length of n >= 0.  Floored halving of a negative number stops at -1,
+     never at 0, so a negative argument has to be refused up front. *)
   fun bitLength n =
     let fun loop (x, acc) =
           if B.compare (x, zero) = EQUAL then acc
           else loop (#1 (B.divMod (x, two)), acc + 1)
-    in loop (n, 0) end
+    in
+      if B.compare (n, zero) = LESS then raise RSA "negative modulus"
+      else loop (n, 0)
+    end
 
   fun modulusBytesN n = (bitLength n + 7) div 8
   fun modulusBytes (pub : pubkey) = modulusBytesN (#n pub)
@@ -166,11 +170,16 @@ struct
   (* RSA primitives                                                   *)
   (* ---------------------------------------------------------------- *)
 
+  (* A decoded key can hold a zero prime or a negative exponent. *)
+  fun modpow (b, x, m) =
+    B.modpow (b, x, m)
+    handle Div => raise RSA "malformed key" | Domain => raise RSA "malformed key"
+
   (* RSAEP / RSAVP1 : c = m^e mod n *)
   fun rsaPublic ({n, e} : pubkey, m) =
     if B.compare (m, zero) = LESS orelse B.compare (m, n) <> LESS
     then raise RSA "message representative out of range"
-    else B.modpow (m, e, n)
+    else modpow (m, e, n)
 
   (* RSADP / RSASP1 via CRT : m = c^d mod n *)
   fun rsaPrivate (k : privkey, c) =
@@ -178,8 +187,8 @@ struct
       val { p, q, dp, dq, qinv, n, ... } = k
       val () = if B.compare (c, zero) = LESS orelse B.compare (c, n) <> LESS
                then raise RSA "ciphertext representative out of range" else ()
-      val m1 = B.modpow (c, dp, p)
-      val m2 = B.modpow (c, dq, q)
+      val m1 = modpow (c, dp, p)
+      val m2 = modpow (c, dq, q)
       val h  = modNN (B.mul (qinv, modNN (B.sub (m1, m2), p)), p)
     in B.add (m2, B.mul (q, h)) end
 
@@ -336,11 +345,14 @@ struct
   (* EME-PKCS1-v1_5 encryption (RFC 8017 sec. 7.2)                    *)
   (* ---------------------------------------------------------------- *)
 
-  (* collect exactly [need] nonzero bytes from randomBytes *)
+  (* collect exactly [need] nonzero bytes from randomBytes; [bad] counts the
+     consecutive chunks without a single nonzero byte, so that a source stuck
+     at zero is reported instead of being polled forever *)
   fun nonZeroPad (randomBytes, need) =
     let
-      fun go (acc, n) =
+      fun go (acc, n, bad) =
         if n = 0 then String.implode (List.rev acc)
+        else if bad >= 16 then raise RSA "randomBytes produced no usable padding"
         else
           let
             val chunk = randomBytes n
@@ -351,8 +363,8 @@ struct
                   else if c = Char.chr 0 then take (cs, acc, n)
                   else take (cs, c :: acc, n - 1)
             val (acc', n') = take (String.explode chunk, acc, n)
-          in go (acc', n') end
-    in go ([], need) end
+          in go (acc', n', if n' = n then bad + 1 else 0) end
+    in go ([], need, 0) end
 
   fun encrypt { pub : pubkey, msg, randomBytes } =
     let
@@ -403,21 +415,29 @@ struct
           val c0  = B.add (top, modNN (x, pow2 (pbits - 2)))
         in if isEven c0 then B.add (c0, one) else c0 end
 
-      (* search upward for a prime p with gcd(e, p-1) = 1 *)
-      fun primeCoprime () =
-        let
-          fun search c =
-            let val p = nextPrime c
-            in if B.compare (B.gcd (e, B.sub (p, one)), one) = EQUAL then p
-               else search (B.add (p, two))
-            end
-        in search (candidate ()) end
+      (* search upward from odd c for a prime p with gcd(e, p-1) = 1 *)
+      fun search c =
+        let val p = nextPrime c
+        in if B.compare (B.gcd (e, B.sub (p, one)), one) = EQUAL then p
+           else search (B.add (p, two))
+        end
 
-      val p0 = primeCoprime ()
-      fun distinctQ () =
-        let val q = primeCoprime ()
-        in if B.compare (q, p0) = EQUAL then distinctQ () else q end
-      val q0 = distinctQ ()
+      val c0 = candidate ()
+      val p0 = search c0
+      (* Draw again while both draws lead to the same prime, but not forever:
+         [randomBytes] may return the same bytes on every call. Stepping on from
+         p0 instead would give a key with p and q so close together that n is
+         easy to factor. *)
+      fun distinct 0 = raise RSA "generate: randomBytes keeps returning the same bytes"
+        | distinct k =
+            let val c = candidate ()
+            in
+              if B.compare (c, c0) = EQUAL then distinct (k - 1)
+              else
+                let val q = search c
+                in if B.compare (q, p0) = EQUAL then distinct (k - 1) else q end
+            end
+      val q0 = distinct 16
       val (p, q) = if B.compare (p0, q0) = LESS then (q0, p0) else (p0, q0)
 
       val n   = B.mul (p, q)
@@ -441,9 +461,14 @@ struct
   fun encodePublicDer ({ n, e } : pubkey) =
     Asn1.encode (Asn1.Seq [ Asn1.Int n, Asn1.Int e ])
 
+  (* DER INTEGERs are signed; a modulus must be positive. *)
+  fun checkModulus n =
+    if B.compare (n, zero) = GREATER then ()
+    else raise RSA "modulus must be positive"
+
   fun decodePublicDer s =
     case Asn1.decode s of
-      Asn1.Seq [ Asn1.Int n, Asn1.Int e ] => { n = n, e = e }
+      Asn1.Seq [ Asn1.Int n, Asn1.Int e ] => (checkModulus n; { n = n, e = e })
     | _ => raise RSA "bad RSAPublicKey"
 
   fun encodePrivateDer (k : privkey) =
@@ -456,7 +481,8 @@ struct
     case Asn1.decode s of
       Asn1.Seq [ Asn1.Int _, Asn1.Int n, Asn1.Int e, Asn1.Int d
                , Asn1.Int p, Asn1.Int q, Asn1.Int dp, Asn1.Int dq, Asn1.Int qinv ] =>
-        { n = n, e = e, d = d, p = p, q = q, dp = dp, dq = dq, qinv = qinv }
+        ( checkModulus n
+        ; { n = n, e = e, d = d, p = p, q = q, dp = dp, dq = dq, qinv = qinv } )
     | _ => raise RSA "bad RSAPrivateKey"
 
   fun encodeSpkiDer (pub : pubkey) =

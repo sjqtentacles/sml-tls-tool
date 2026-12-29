@@ -572,11 +572,16 @@ struct
               end
     end
 
-  (* ----- deterministic Miller-Rabin ----- *)
+  (* ----- fixed-base Miller-Rabin ----- *)
 
   val witnessBases = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
 
-  fun isProbablePrime (n, rounds) =
+  fun usesAllBases rounds =
+    case toInt rounds of
+        SOME r => r >= List.length witnessBases
+      | NONE => true
+
+  fun millerRabin (n, rounds) =
     let
       val twoB = fromInt 2
     in
@@ -754,13 +759,16 @@ struct
     else if compare (n, zeroB) = LESS then raise Domain
     else if k = 1 then n
     else if compare (n, zeroB) = EQUAL then zeroB
+    (* n < 2^(bitLength n) <= 2^k, so the root is 1; answered before any
+       arithmetic on k, which may be as large as Int.maxInt *)
+    else if k >= bitLengthOf n then oneB
     else if k = 2 then isqrtB n
     else
       let
         val kB = fromInt k
         val km1 = fromInt (k - 1)
         val bl = bitLengthOf n
-        val x0 = shlB (oneB, Int.div (bl + k - 1, k) + 1)    (* upper bound *)
+        val x0 = shlB (oneB, Int.div (bl - 1, k) + 2)    (* upper bound *)
         fun newton x =
           let
             val xk1 = pow (x, km1)
@@ -772,6 +780,96 @@ struct
         val x1 = down approx
         fun up x = if compare (pow (add (x, oneB), kB), n) <> GREATER then up (add (x, oneB)) else x
       in up x1 end
+
+  (* ----- strong Lucas test and the public primality test ----- *)
+
+  (* Jacobi symbol (a/n) for odd n > 0. *)
+  fun jacobi (a, n) =
+    let
+      fun low (BI (_, m), mask) = Word32.andb (magLimb (m, 0), mask)
+      fun loop (a, n, t) =       (* a in [0, n), n odd *)
+        case a of
+            BI (0, _) => if compare (n, oneB) = EQUAL then t else 0
+          | BI (_, ma) =>
+              let
+                val z = trailingZeros ma
+                val a' = BI (1, shrBits (ma, z))
+                val n8 = low (n, 0w7)
+                val t1 = if Int.mod (z, 2) = 1 andalso (n8 = 0w3 orelse n8 = 0w5)
+                         then Int.~ t else t
+                val t2 = if low (a', 0w3) = 0w3 andalso low (n, 0w3) = 0w3
+                         then Int.~ t1 else t1
+              in
+                loop (#2 (divMod (n, a')), a', t2)
+              end
+    in
+      loop (#2 (divMod (a, n)), n, 1)
+    end
+
+  (* Strong Lucas probable-prime test with Selfridge's parameters (P = 1,
+     Q = (1 - D) / 4 for the first D in 5, ~7, 9, ~11, ... with (D/n) = ~1),
+     for odd n larger than any D tried.  A perfect square has no such D, so
+     squares are rejected first. *)
+  fun strongLucas n =
+    let
+      val root = isqrtB n
+      fun findD d =
+        case jacobi (fromInt d, n) of
+            ~1 => SOME d
+          | 0 => NONE                       (* d shares a factor with n *)
+          | _ => findD (if d > 0 then Int.~ (d + 2) else Int.~ d + 2)
+    in
+      if compare (mul (root, root), n) = EQUAL then false
+      else
+        case findD 5 of
+            NONE => false
+          | SOME d =>
+              let
+                fun reduce x = #2 (divMod (x, n))
+                fun half x =                (* x / 2 mod n, for x in [0, n) *)
+                  if bitB (x, 0) then shrB (add (x, n), 1) else shrB (x, 1)
+                val dB = fromInt d
+                val q = reduce (fromInt (Int.div (1 - d, 4)))
+                val BI (_, mnp1) = add (n, oneB)
+                val s = trailingZeros mnp1
+                val k = shrBits (mnp1, s)   (* n+1 = k * 2^s *)
+                fun nextV (v, qk) = reduce (sub (mul (v, v), add (qk, qk)))
+                (* left-to-right ladder on (U_j, V_j, Q^j) *)
+                fun ladder (i, u, v, qk) =
+                  if i < 0 then (u, v, qk)
+                  else
+                    let
+                      val u2 = reduce (mul (u, v))
+                      val v2 = nextV (v, qk)
+                      val q2 = reduce (mul (qk, qk))
+                    in
+                      if testBit (k, i)
+                      then ladder (i - 1, half (reduce (add (u2, v2))),
+                                   half (reduce (add (mul (dB, u2), v2))),
+                                   reduce (mul (q2, q)))
+                      else ladder (i - 1, u2, v2, q2)
+                    end
+                val (u, v, qk) = ladder (bitLength k - 2, oneB, oneB, q)
+                fun isZero (BI (sgn, _)) = sgn = 0
+                (* some V_(k * 2^r) = 0 with 0 <= r < s *)
+                fun anyV (r, v, qk) =
+                  r < s andalso
+                  (isZero v orelse anyV (r + 1, nextV (v, qk), reduce (mul (qk, qk))))
+              in
+                isZero u orelse anyV (0, v, qk)
+              end
+    end
+
+  (* The least composite that is a strong probable prime to every base in
+     [witnessBases] (Sorenson and Webster; OEIS A014233).  Below it the full
+     base set is a proof; from it on, a strong Lucas test is added. *)
+  val witnessLimit = valOf (fromString "318665857834031151167461")
+
+  fun isProbablePrime (n, rounds) =
+    millerRabin (n, rounds)
+    andalso (not (usesAllBases rounds)
+             orelse compare (n, witnessLimit) = LESS
+             orelse strongLucas n)
 
   (* ----- byte serialization (big-endian, unsigned magnitude) ----- *)
 

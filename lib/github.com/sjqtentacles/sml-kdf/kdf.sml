@@ -35,9 +35,10 @@ struct
     fun expand prf {prk, info, len} =
       let
         val hl = hashLen prf
-        val n  = (len + hl - 1) div hl
         val () = if len < 0 then raise Kdf "expand: negative length" else ()
-        val () = if n > 255 then raise Kdf "expand: length exceeds 255*HashLen" else ()
+        val () = if len > 255 * hl then raise Kdf "expand: length exceeds 255*HashLen" else ()
+        (* after the range check: len + hl - 1 can overflow a 32-bit Int *)
+        val n  = (len + hl - 1) div hl
         fun loop (i, prev, acc) =
           if i > n then String.concat (List.rev acc)
           else
@@ -151,11 +152,23 @@ struct
 
   fun isPowerOfTwo n = n > 1 andalso Word.andb (Word.fromInt n, Word.fromInt (n - 1)) = 0w0
 
+  (* Largest byte string scrypt will ask PBKDF2 for: 2^30. The same on every
+     compiler, and small enough that no size below overflows a 32-bit Int. *)
+  val maxBytes = 1073741824
+
   fun scrypt {password, salt, n, r, p, dkLen} =
     let
       val () = if not (isPowerOfTwo n) then raise Kdf "scrypt: n must be a power of two > 1" else ()
       val () = if r < 1 orelse p < 1 then raise Kdf "scrypt: r and p must be >= 1" else ()
       val () = if dkLen < 1 then raise Kdf "scrypt: dkLen must be >= 1" else ()
+      (* RFC 7914 section 6: n < 2^(128*r/8). For r >= 2 the bound is at least
+         2^32, beyond any usable n. *)
+      val () = if r = 1 andalso n >= 65536
+               then raise Kdf "scrypt: n must be less than 2^(16*r)" else ()
+      (* 128*r*p <= maxBytes, tested by division so that it cannot overflow *)
+      val () = if r > maxBytes div 128 div p
+               then raise Kdf "scrypt: r*p too large" else ()
+      val () = if dkLen > maxBytes then raise Kdf "scrypt: dkLen too large" else ()
       val blockBytes = 128 * r
       (* B = PBKDF2-HMAC-SHA256(password, salt, 1, p*128*r) *)
       val b0 = Pbkdf2.pbkdf2Sha256

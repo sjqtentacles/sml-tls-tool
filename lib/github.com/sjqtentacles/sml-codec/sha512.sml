@@ -116,6 +116,16 @@ struct
         (List.tabulate (8, fn i => i))
     in () end
 
+  (* The low 8 bytes, big-endian, of the message length in bits. Computed in
+     Word64: mlen * 8 overflows a 32-bit int from 2^28 bytes on. *)
+  fun lengthField mlen =
+    let val bitlen = Word64.<< (Word64.fromInt mlen, 0w3)
+    in
+      String.implode (List.tabulate (8, fn i =>
+        Char.chr (Word64.toInt (Word64.andb
+          (Word64.>> (bitlen, Word.fromInt (56 - i*8)), 0wxff)))))
+    end
+
   fun digestWords (msg : string) : Word64.word array =
     let
       val hv = Array.fromList
@@ -124,18 +134,13 @@ struct
         , 0wx510e527fade682d1, 0wx9b05688c2b3e6c1f
         , 0wx1f83d9abfb41bd6b, 0wx5be0cd19137e2179 ]
       val mlen   = String.size msg
-      val bitlen = mlen * 8
       (* Padding: 0x80, zeros, 16-byte BE length (we only handle mlen < 2^61) *)
       val pad1   = String.str (Char.chr 128)
       val fill   = (112 - (mlen + 1) mod 128 + 128) mod 128
       val zeros  = String.implode (List.tabulate (fill, fn _ => #"\000"))
-      (* High 8 bytes of 128-bit length = 0; low 8 bytes = bitlen *)
+      (* High 8 bytes of 128-bit length = 0 *)
       val lenhi  = "\000\000\000\000\000\000\000\000"
-      val lenlo  = String.implode (List.tabulate (8, fn i =>
-                     Char.chr (Word64.toInt (Word64.andb
-                       (Word64.>> (Word64.fromInt bitlen,
-                                   Word.fromInt (56 - i*8)), 0wxff)))))
-      val padded = msg ^ pad1 ^ zeros ^ lenhi ^ lenlo
+      val padded = msg ^ pad1 ^ zeros ^ lenhi ^ lengthField mlen
       val nblk   = String.size padded div 128
       val () = List.app (fn b => compress hv padded (b * 128))
                         (List.tabulate (nblk, fn i => i))

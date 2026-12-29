@@ -7,6 +7,8 @@
 
 structure Pbkdf2 :> PBKDF2 =
 struct
+  exception InvalidParams of string
+
   fun xorStr (a : string, b : string) : string =
     String.implode (List.tabulate (String.size a, fn i =>
       Char.chr (Word.toInt (Word.xorb
@@ -22,6 +24,9 @@ struct
   fun derive (prf : string -> string -> string) (hLen : int)
              {password:string, salt:string, iters:int, dkLen:int} : string =
     let
+      val () = if iters < 1 then raise InvalidParams "iters must be at least 1"
+               else if dkLen < 0 then raise InvalidParams "dkLen must not be negative"
+               else ()
       val nBlocks = (dkLen + hLen - 1) div hLen
 
       fun block (i : int) : string =
