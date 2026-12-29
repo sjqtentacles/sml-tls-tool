@@ -76,6 +76,7 @@ all-tests: test test-poly verify-identical
 
 # ---- TCP socket driver (client/server) ----
 $(BIN)/socket_shim: $(SHIM_MLB) src/socket_shim.sig src/socket_shim.sml \
+                    src/bogoargs.sig src/bogoargs.sml \
                     $(PUMP_SRCS) cli/socket_main.sml | $(BIN)
 	$(MLTON) -output $@ $(SHIM_MLB)
 

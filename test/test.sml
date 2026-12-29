@@ -79,10 +79,14 @@ struct
         (4433, #port (BogoArgs.parseArgs ["-port", "4433"]))
       val () = checkInt "-port 0 is accepted"
         (0, #port (BogoArgs.parseArgs ["-port", "0"]))
-      val () = checkInt "-port at the 32-bit boundary (2147483647) is accepted"
-        (2147483647, #port (BogoArgs.parseArgs ["-port", "2147483647"]))
-      val () = checkRaises "-port one past the 32-bit boundary raises BadArg"
-        (fn () => BogoArgs.parseArgs ["-port", "2147483648"])
+      val () = checkInt "-port 65535 is accepted"
+        (65535, #port (BogoArgs.parseArgs ["-port", "65535"]))
+      val () = List.app
+        (fn p => checkRaises ("-port " ^ p ^ " raises BadArg")
+           (fn () => BogoArgs.parseArgs ["-port", p]))
+        ["65536", "2147483647", "2147483648", "99999999999", "44x3", " 443", "+443", "~1", ""]
+      val () = check "parsePort" (List.map BogoArgs.parsePort ["443", "0", "65536", "44x3", ""]
+        = [SOME 443, SOME 0, NONE, NONE, NONE])
       val () = checkRaises "-port negative raises BadArg"
         (fn () => BogoArgs.parseArgs ["-port", "-1"])
       val () = checkRaises "-port non-numeric raises BadArg"
@@ -101,8 +105,8 @@ struct
       val () = check "-expect-handshake-success sets the flag"
         (#expectHandshakeSuccess (BogoArgs.parseArgs ["-expect-handshake-success"]))
       val v2 = BogoArgs.parseArgs ["-expect-.*-error", "alert=40"]
-      val () = check "-expect-.*-error captures its value"
-        (#expectError v2 = SOME "alert=40")
+      val () = check "-expect-.*-error is not a flag, so it is stashed"
+        (#rest v2 = ["alert=40", "-expect-.*-error"])
       val v3 = BogoArgs.parseArgs ["-expect-msg", "hello"]
       val () = check "-expect-msg captures its value"
         (#expectMsg v3 = SOME "hello")

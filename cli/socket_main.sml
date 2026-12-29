@@ -18,7 +18,7 @@ val dummyRnd = String.implode (List.tabulate (32, fn i => Char.chr (i mod 256)))
 val () =
   case CommandLine.arguments () of
     ["client", host, portStr] =>
-      (case Int.fromString portStr of
+      (case BogoArgs.parsePort portStr of
            SOME port =>
              (SocketShim.clientHandshake
                 {host = host, port = port,
@@ -30,7 +30,7 @@ val () =
               OS.Process.exit OS.Process.success)
          | NONE => err "bad port")
   | ["server", portStr] =>
-      (case Int.fromString portStr of
+      (case BogoArgs.parsePort portStr of
            SOME port =>
              (SocketShim.serverHandshake
                 {port = port, x25519PrivateKey = dummyKey,

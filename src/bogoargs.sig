@@ -17,7 +17,6 @@ sig
     minVersion : Word16.word option,
     maxVersion : Word16.word option,
     expectHandshakeSuccess : bool,
-    expectError : string option,
     expectMsg : string option,
     rest : string list          (* unrecognised flags, in reverse order *)
   }
@@ -25,12 +24,15 @@ sig
   val defaultArgs : args
 
   (* Parse a full argv (as from CommandLine.arguments ()) into an args
-     record. Raises BadArg on a malformed -port, an unknown -*-version, or a
-     -port, -*-version or -expect-msg with no value after it. An
+     record. Raises BadArg on a -port that parsePort rejects, an unknown
+     -*-version, or a -port, -*-version or -expect-msg with no value after it. An
      unrecognised flag (and any following bare token) is not an error -- it
      is stashed into `rest`, since BoGo passes many flags this shim does not
      yet act on. *)
   val parseArgs : string list -> args
+
+  (* A TCP port: digits only, 0 to 65535. NONE for anything else. *)
+  val parsePort : string -> int option
 
   (* The octets a shim must write before its first TLS byte: the value of
      `-shim-id`, a 64-bit unsigned integer, in little-endian order. "" when

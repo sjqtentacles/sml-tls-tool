@@ -11,4 +11,6 @@ $(SML_LIB)/basis/unsafe.mlb
 ../src/handshakepump.sml
 ../src/socket_shim.sig
 ../src/socket_shim.sml
+../src/bogoargs.sig
+../src/bogoargs.sml
 socket_main.sml

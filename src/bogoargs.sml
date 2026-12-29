@@ -10,7 +10,6 @@ struct
     minVersion : Word16.word option,
     maxVersion : Word16.word option,
     expectHandshakeSuccess : bool,
-    expectError : string option,
     expectMsg : string option,
     rest : string list
   }
@@ -21,7 +20,6 @@ struct
     minVersion = NONE,
     maxVersion = NONE,
     expectHandshakeSuccess = false,
-    expectError = NONE,
     expectMsg = NONE,
     rest = []
   }
@@ -29,42 +27,30 @@ struct
   fun setRole a r = {role = r, port = #port a, minVersion = #minVersion a,
                      maxVersion = #maxVersion a,
                      expectHandshakeSuccess = #expectHandshakeSuccess a,
-                     expectError = #expectError a,
                      expectMsg = #expectMsg a, rest = #rest a}
   fun setPort a p = {role = #role a, port = p, minVersion = #minVersion a,
                      maxVersion = #maxVersion a,
                      expectHandshakeSuccess = #expectHandshakeSuccess a,
-                     expectError = #expectError a,
                      expectMsg = #expectMsg a, rest = #rest a}
   fun setMin a v = {role = #role a, port = #port a, minVersion = SOME v,
                     maxVersion = #maxVersion a,
                     expectHandshakeSuccess = #expectHandshakeSuccess a,
-                    expectError = #expectError a,
                     expectMsg = #expectMsg a, rest = #rest a}
   fun setMax a v = {role = #role a, port = #port a, minVersion = #minVersion a,
                     maxVersion = SOME v,
                     expectHandshakeSuccess = #expectHandshakeSuccess a,
-                    expectError = #expectError a,
                     expectMsg = #expectMsg a, rest = #rest a}
   fun setHS a = {role = #role a, port = #port a, minVersion = #minVersion a,
                  maxVersion = #maxVersion a,
                  expectHandshakeSuccess = true,
-                 expectError = #expectError a,
                  expectMsg = #expectMsg a, rest = #rest a}
-  fun setErr a e = {role = #role a, port = #port a, minVersion = #minVersion a,
-                    maxVersion = #maxVersion a,
-                    expectHandshakeSuccess = #expectHandshakeSuccess a,
-                    expectError = SOME e,
-                    expectMsg = #expectMsg a, rest = #rest a}
   fun setMsg a m = {role = #role a, port = #port a, minVersion = #minVersion a,
                     maxVersion = #maxVersion a,
                     expectHandshakeSuccess = #expectHandshakeSuccess a,
-                    expectError = #expectError a,
                     expectMsg = SOME m, rest = #rest a}
   fun pushRest a s = {role = #role a, port = #port a, minVersion = #minVersion a,
                       maxVersion = #maxVersion a,
                       expectHandshakeSuccess = #expectHandshakeSuccess a,
-                      expectError = #expectError a,
                       expectMsg = #expectMsg a, rest = s :: #rest a}
 
   (* Map BoGo version strings to the TLS version word. BoGo uses "TLS1",
@@ -77,6 +63,14 @@ struct
     | parseVersion "TLS1"   = 0wx0301
     | parseVersion v        = raise BadArg ("unknown version: " ^ v)
 
+  (* Read as an IntInf: Int.fromString raises Overflow on a long number under
+     MLton (32-bit int) but not under Poly/ML (63-bit). *)
+  fun parsePort s =
+    if s = "" orelse not (CharVector.all Char.isDigit s) then NONE
+    else case IntInf.fromString s of
+             SOME n => if n <= 65535 then SOME (IntInf.toInt n) else NONE
+           | NONE => NONE
+
   fun parseArgs args =
     let
       (* These get here only when no value follows them. *)
@@ -85,21 +79,14 @@ struct
         | go ("-server" :: rest) a = go rest (setRole a Server)
         | go ("-client" :: rest) a = go rest (setRole a Client)
         | go ("-port" :: p :: rest) a =
-            (* Parse via IntInf + fixed 32-bit bound so an oversized -port
-               fails cleanly rather than raising Overflow under MLton's
-               32-bit int (Poly/ML's 63-bit int would accept it) -- keeps
-               behaviour identical across compilers. *)
-            (case IntInf.fromString p of
-                 SOME n => if n >= 0 andalso n <= 2147483647
-                           then go rest (setPort a (IntInf.toInt n))
-                           else raise BadArg ("bad -port: " ^ p)
+            (case parsePort p of
+                 SOME n => go rest (setPort a n)
                | NONE => raise BadArg ("bad -port: " ^ p))
         | go ("-min-version" :: v :: rest) a =
             go rest (setMin a (parseVersion v))
         | go ("-max-version" :: v :: rest) a =
             go rest (setMax a (parseVersion v))
         | go ("-expect-handshake-success" :: rest) a = go rest (setHS a)
-        | go ("-expect-.*-error" :: v :: rest) a = go rest (setErr a v)
         | go ("-expect-msg" :: v :: rest) a = go rest (setMsg a v)
         | go (flag :: rest) a =
             if List.null rest andalso List.exists (fn f => f = flag) valued
