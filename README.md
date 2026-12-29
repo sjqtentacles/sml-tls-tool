@@ -24,6 +24,8 @@ sml-tls-tool/
   lib/github.com/sjqtentacles/   vendored sml-tls + crypto tower (no .git)
   src/
     socket_shim.sig/sml      TCP driver: drives TlsClient/TlsServer over real sockets
+    recordframer.sig/sml     pure: TCP byte stream -> whole TLS records
+    handshakepump.sig/sml    pure: feeds received bytes to TlsClient/TlsServer
     bogo_shim.sig/sml        BoringSSL BoGo runner shim
   cli/
     socket_shim.mlb          MLB for the socket driver CLI
@@ -82,17 +84,22 @@ land, which is exactly what AFL should surface at J2.
 This repo is IMPURE by design (real sockets, subprocesses, AFL stdin), so
 most of it has no deterministic test surface — the TLS protocol logic lives
 in, and is tested by, the pure `sml-tls` core. What genuinely is pure and
-deterministic here is the transport-adjacent parsing this tool owns:
+deterministic here is the transport-adjacent code this tool owns:
 
 - **`src/bytevec.sig`/`.sml`** — the `string <-> Word8Vector.vector`
   conversion the socket API needs.
 - **`src/bogoargs.sig`/`.sml`** — parsing of BoGo's `-server -port 1234
   -expect-handshake-success ...` command-line flags.
+- **`src/recordframer.sig`/`.sml`** — splitting a TCP byte stream into whole
+  TLS records.
+- **`src/handshakepump.sig`/`.sml`** — driving a handshake from bytes that
+  arrive in arbitrary pieces.
 
-`test/test.sml` (42 assertions) exercises both exhaustively — round-trips
+`test/test.sml` (75 assertions) exercises them — round-trips
 over all 256 byte values, the documented 32-bit `-port` overflow behavior,
-every recognised flag alone and in combination, and unrecognised-flag
-stashing — and is held to the same dual-compiler byte-identical bar as
+every recognised flag alone and in combination, unrecognised-flag
+stashing, and a client and a server handshaking in memory over streams cut
+into pieces — and is held to the same dual-compiler byte-identical bar as
 every other repo in the fleet (`make all-tests`).
 
 ## Running each harness
@@ -107,7 +114,8 @@ every other repo in the fleet (`make all-tests`).
 Drives a single TLS 1.3 handshake through the pure `TlsClient` /
 `TlsServer` state machine over a real TCP connection. The X25519 key
 and randoms are deterministic zeros for now; this is the transport
-foundation. It will fail at the AEAD boundary until J1.
+foundation. The two commands above complete a handshake with each other. The
+exit status is 0 only when the handshake completes.
 
 ### 2. BoringSSL BoGo
 
@@ -122,9 +130,12 @@ The script:
 3. Builds the BoGo runner (`ssl/test/runner`).
 4. Runs the runner against our shim on a loopback port.
 
+The runner owns the listening socket, so the shim connects to `-port` in both
+roles and first writes its `-shim-id`. `-ipv6` is not supported.
+
 The shim parses the BoGo CLI flag subset (`-server`/`-client`, `-port`,
 `-min-version`/`-max-version`, `-expect-handshake-success`,
-`-expect-.*-error`, `-expect-msg`) and delegates the handshake to
+`-expect-.*-error`, `-expect-msg`, `-shim-id`) and delegates the handshake to
 `SocketShim`. PORTING.md for the shim protocol:
 <https://boringssl.googlesource.com/boringssl/+/master/ssl/test/PORTING.md>.
 
@@ -158,6 +169,9 @@ bug to capture as a regression at J2.
 scripts/run_afl.sh                  # fuzz all decoders in parallel
 scripts/run_afl.sh record           # fuzz one decoder
 ```
+
+An uncaught exception in a decoder is turned into SIGABRT, because AFL counts
+only death by a signal as a crash.
 
 Each decoder harness is persistent-mode (`AFL_PERSISTENT=1`) for
 throughput. Seed corpora live under `fuzz/corpus/<decoder>/` and are

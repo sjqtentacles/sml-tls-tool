@@ -16,8 +16,9 @@
 # This tool opens real TCP sockets, spawns subprocesses, and reads from
 # stdin (AFL). It is NOT part of the dual-compiler deterministic purity
 # guarantee of sml-tls; all protocol logic stays in the pure library.
-# The one exception is test/: ByteVec and BogoArgs (src/bytevec.*,
-# src/bogoargs.*) are pure and deterministic, and are held to the same
+# The one exception is test/: ByteVec, BogoArgs, RecordFramer and
+# HandshakePump (src/bytevec.*, src/bogoargs.*, src/recordframer.*,
+# src/handshakepump.*) are pure and deterministic, and are held to the same
 # dual-compiler byte-identical bar as every other repo in the fleet.
 
 MLTON      ?= mlton
@@ -44,9 +45,12 @@ AFL_BINS := $(patsubst fuzz/%.mlb,$(BIN)/%,$(AFL_MLB))
 
 all: $(BIN)/socket_shim $(BIN)/bogo_shim afl-all
 
-# ---- pure-surface test suite (ByteVec, BogoArgs) ----
+# ---- pure-surface test suite (ByteVec, BogoArgs, RecordFramer, HandshakePump) ----
+PUMP_SRCS := src/recordframer.sig src/recordframer.sml \
+             src/handshakepump.sig src/handshakepump.sml \
+             $(TLSDIR)/sources.mlb
 TEST_SRCS := src/bytevec.sig src/bytevec.sml src/bogoargs.sig src/bogoargs.sml \
-             $(wildcard test/*.sml) $(TEST_MLB)
+             $(PUMP_SRCS) $(wildcard test/*.sml) $(TEST_MLB)
 
 $(BIN)/test-mlton: $(TEST_SRCS) | $(BIN)
 	$(MLTON) -output $@ $(TEST_MLB)
@@ -72,13 +76,13 @@ all-tests: test test-poly verify-identical
 
 # ---- TCP socket driver (client/server) ----
 $(BIN)/socket_shim: $(SHIM_MLB) src/socket_shim.sig src/socket_shim.sml \
-                    cli/socket_main.sml $(TLSDIR)/sources.mlb | $(BIN)
+                    $(PUMP_SRCS) cli/socket_main.sml | $(BIN)
 	$(MLTON) -output $@ $(SHIM_MLB)
 
 # ---- BoGo shim CLI ----
 $(BIN)/bogo_shim: $(BOGO_MLB) src/socket_shim.sig src/socket_shim.sml \
-                  src/bogo_shim.sig src/bogo_shim.sml cli/bogo_main.sml \
-                  $(TLSDIR)/sources.mlb | $(BIN)
+                  src/bogoargs.sig src/bogoargs.sml $(PUMP_SRCS) \
+                  src/bogo_shim.sig src/bogo_shim.sml cli/bogo_main.sml | $(BIN)
 	$(MLTON) -output $@ $(BOGO_MLB)
 
 # ---- AFL harnesses ----

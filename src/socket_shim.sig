@@ -17,14 +17,18 @@ sig
      then pumps bytes between the socket and `TlsClient.step` until
      either the client reaches `Connected` or the peer closes.
 
-     Returns the final transcript string on success, raises `Shim` on
-     any transport or protocol failure.
-
-     NOTE: until J1 wires AEAD into the state machine, the records the
-     peer sends after ServerHello are AEAD-protected and `TlsClient.step`
-     cannot decrypt them; the shim will still pump bytes but the client
-     is expected to remain non-Connected. This is the J2 gate. *)
+     Returns when the client reaches `Connected`, raises `Shim` on any
+     transport or protocol failure. *)
   val clientHandshake :
+    { host : string, port : int,
+      x25519PrivateKey : string,
+      clientRandom : string,
+      legacySessionId : string,
+      cipherSuites : Word16.word list } -> unit
+
+  (* As clientHandshake, but send `preamble` before the first TLS byte. *)
+  val clientHandshakeWith :
+    string ->
     { host : string, port : int,
       x25519PrivateKey : string,
       clientRandom : string,
@@ -33,9 +37,20 @@ sig
 
   (* Listen on `port`, accept one connection, and drive a TlsServer
      handshake against the connecting peer. Uses the supplied server
-     config (key, random, cipher suite). Returns when the peer closes
-     or the server reaches `Connected`. *)
+     config (key, random, cipher suite). Returns when the server reaches
+     `Connected`; raises `Shim` on a fatal alert, on a malformed record, or
+     when the peer closes first. *)
   val serverHandshake :
+    { port : int,
+      x25519PrivateKey : string,
+      serverRandom : string,
+      cipherSuite : Word16.word } -> unit
+
+  (* As serverHandshake, but reach the peer by connecting to `host:port`, and
+     send `preamble` before the first TLS byte. This is how a BoGo shim plays
+     the server: the runner owns the listening socket in both roles. *)
+  val serverHandshakeDialing :
+    { host : string, preamble : string } ->
     { port : int,
       x25519PrivateKey : string,
       serverRandom : string,

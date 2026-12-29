@@ -16,6 +16,16 @@
 
 structure AflHarness =
 struct
+  (* AFL counts only death by a signal as a crash, and an uncaught exception
+     merely exits with status 1, so turn it into SIGABRT. *)
+  fun guard decode s =
+    ignore (decode s)
+    handle e =>
+      ( TextIO.output (TextIO.stdErr, "uncaught " ^ exnMessage e ^ "\n")
+      ; TextIO.flushOut TextIO.stdErr
+      ; Posix.Process.kill
+          (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.abrt) )
+
   (* Read up to maxN bytes from TextIO.stdIn. Returns "" on EOF.
      We read one character at a time; AFL inputs are small. *)
   fun readStdinBytes maxN =
@@ -41,11 +51,11 @@ struct
       fun once () =
         let val s = readStdinBytes 65536
         in if String.size s = 0 then ()
-           else (ignore (decode s); ()) end
+           else guard decode s end
       fun loop () =
         let val s = readStdinBytes 65536
         in if String.size s = 0 then ()
-           else (ignore (decode s);
+           else (guard decode s;
                  print ".";
                  loop ()) end
     in

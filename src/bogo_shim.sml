@@ -8,7 +8,8 @@
 
      - The shim is invoked with command-line args describing the test:
          -server / -client   role
-         -port N              TCP port to connect/accept on (loopback)
+         -port N              TCP port to connect to (loopback), in both roles
+         -shim-id N           sent as 8 little-endian bytes before any TLS
          -expect-handshake-success / -expect-.*-error   expected outcomes
          -min-version / -max-version  TLS version bounds
          -cipher ...          cipher selection
@@ -34,24 +35,25 @@ struct
 
   (* ---- handshake driver ----
 
-     The shim performs a real TCP handshake on the loopback port BoGo
-     assigns. For -client: connect to that port. For -server: accept
-     on it. The actual TLS handshake runs through the pure sml-tls
+     The runner listens on the loopback port it assigns, and the shim
+     connects to that port in both TLS roles, writing its -shim-id first. The actual TLS handshake runs through the pure sml-tls
      state machine via SocketShim. *)
   fun doHandshake (a : args) =
     let
+      val preamble = shimIdPreamble a
       val key = String.implode (List.tabulate (32, fn _ => #"\000"))
       val rnd = String.implode (List.tabulate (32, fn i => Char.chr (i mod 256)))
     in
       case #role a of
           Client =>
-            SocketShim.clientHandshake
+            SocketShim.clientHandshakeWith preamble
               {host = "127.0.0.1", port = #port a,
                x25519PrivateKey = key, clientRandom = rnd,
                legacySessionId = "",
                cipherSuites = [TlsHandshake.suiteTlsAes128GcmSha256]}
         | Server =>
-            SocketShim.serverHandshake
+            SocketShim.serverHandshakeDialing
+              {host = "127.0.0.1", preamble = preamble}
               {port = #port a, x25519PrivateKey = key, serverRandom = rnd,
                cipherSuite = TlsHandshake.suiteTlsAes128GcmSha256}
     end

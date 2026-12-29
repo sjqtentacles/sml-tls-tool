@@ -79,6 +79,8 @@ struct
 
   fun parseArgs args =
     let
+      (* These get here only when no value follows them. *)
+      val valued = ["-port", "-min-version", "-max-version", "-expect-msg"]
       fun go [] a = a
         | go ("-server" :: rest) a = go rest (setRole a Server)
         | go ("-client" :: rest) a = go rest (setRole a Client)
@@ -99,6 +101,30 @@ struct
         | go ("-expect-handshake-success" :: rest) a = go rest (setHS a)
         | go ("-expect-.*-error" :: v :: rest) a = go rest (setErr a v)
         | go ("-expect-msg" :: v :: rest) a = go rest (setMsg a v)
-        | go (flag :: rest) a = go rest (pushRest a flag)  (* unknown: stash *)
+        | go (flag :: rest) a =
+            if List.null rest andalso List.exists (fn f => f = flag) valued
+            then raise BadArg ("missing value for " ^ flag)
+            else go rest (pushRest a flag)  (* unknown: stash *)
     in go args defaultArgs end
+
+  fun shimIdPreamble (a : args) =
+    let
+      (* `rest` is reversed, so the value comes before its flag. *)
+      fun find (v :: "-shim-id" :: _) = SOME v
+        | find (_ :: more) = find more
+        | find [] = NONE
+      fun littleEndian (0, _) = []
+        | littleEndian (k, n) =
+            Char.chr (IntInf.toInt (n mod 256)) :: littleEndian (k - 1, n div 256)
+      fun bad v = raise BadArg ("bad -shim-id: " ^ v)
+    in
+      case find (#rest a) of
+          NONE => ""
+        | SOME v =>
+            if v = "" orelse not (CharVector.all Char.isDigit v) then bad v
+            else case IntInf.fromString v of
+                     SOME n => if n < IntInf.pow (2, 64)
+                               then String.implode (littleEndian (8, n)) else bad v
+                   | NONE => bad v
+    end
 end

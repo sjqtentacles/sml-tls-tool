@@ -2,10 +2,11 @@
  *
  * This is an IMPURE, quarantined harness repo (real sockets, subprocesses,
  * AFL stdin) -- see README.md. Its only genuinely pure, deterministic
- * surface is the transport-adjacent parsing it owns: byte<->vector
- * conversion (ByteVec) and BoGo command-line flag parsing (BogoArgs). Both
- * are exercised here exhaustively; the TLS protocol logic itself is tested
- * in the pure sml-tls core. *)
+ * surface is the transport-adjacent code it owns: byte<->vector conversion
+ * (ByteVec), BoGo command-line flag parsing (BogoArgs), record framing
+ * (RecordFramer) and the handshake pump (HandshakePump), run here client
+ * against server in memory. The TLS protocol logic itself is tested in the
+ * pure sml-tls core. *)
 
 structure Tests =
 struct
@@ -127,10 +128,183 @@ struct
         (#rest full = ["TLS_AES_128_GCM_SHA256", "-cipher"])
     in () end
 
+  fun raisesBadArg args =
+    (ignore (BogoArgs.parseArgs args); false) handle BogoArgs.BadArg _ => true | _ => false
+
+  fun runMissingValues () =
+    let
+      val () = section "BogoArgs.parseArgs: flags with no value"
+      val () = check "-port last" (raisesBadArg ["-server", "-port"])
+      val () = check "-min-version last" (raisesBadArg ["-min-version"])
+      val () = check "-max-version last" (raisesBadArg ["-max-version"])
+      val () = check "-expect-msg last" (raisesBadArg ["-port", "1", "-expect-msg"])
+      val () = check "an unknown flag last is still stashed"
+        (#rest (BogoArgs.parseArgs ["-server", "-async"]) = ["-async"])
+    in () end
+
+  fun runShimId () =
+    let
+      val () = section "BogoArgs.shimIdPreamble"
+      fun preamble args = BogoArgs.shimIdPreamble (BogoArgs.parseArgs args)
+      fun bad v = (ignore (preamble ["-shim-id", v]); false)
+                  handle BogoArgs.BadArg _ => true | _ => false
+      val () = check "no -shim-id, nothing to write" (preamble ["-server"] = "")
+      val () = check "258 is 02 01 00 00 00 00 00 00"
+        (preamble ["-server", "-port", "9", "-shim-id", "258", "-async"]
+         = "\002\001\000\000\000\000\000\000")
+      val () = check "0" (preamble ["-shim-id", "0"] = "\000\000\000\000\000\000\000\000")
+      val () = check "2^64 - 1"
+        (preamble ["-shim-id", "18446744073709551615"]
+         = "\255\255\255\255\255\255\255\255")
+      val () = check "2^64 raises BadArg" (bad "18446744073709551616")
+      val () = check "trailing garbage raises BadArg" (bad "7x")
+    in () end
+
+  fun runFramer () =
+    let
+      val () = section "RecordFramer"
+      fun feedAll chunks =
+        let fun go ([], fr, out) = (out, fr)
+              | go (c :: cs, fr, out) =
+                  let val (rs, fr') = RecordFramer.feed (fr, c)
+                  in go (cs, fr', out @ rs) end
+        in #1 (go (chunks, RecordFramer.empty, [])) end
+      val a = "\022\003\003\000\003abc" and b = "\023\003\003\000\000"
+      val () = checkStringList "one whole record" ([a], feedAll [a])
+      val () = checkStringList "two records in one chunk" ([a, b], feedAll [a ^ b])
+      val () = checkStringList "one octet at a time"
+        ([a, b], feedAll (List.map String.str (String.explode (a ^ b))))
+      val () = checkStringList "an unfinished record is held back"
+        ([a], feedAll [a ^ String.substring (a, 0, 7)])
+      val () = checkStringList "nothing in, nothing out" ([], feedAll [""])
+      fun body n = "\023\003\003" ^ String.str (Char.chr (n div 256))
+                   ^ String.str (Char.chr (n mod 256)) ^ CharVector.tabulate (n, fn _ => #"x")
+      val () = check "a 16640-octet body is accepted" (feedAll [body 16640] = [body 16640])
+      val () = checkRaises "a 16641-octet body is rejected" (fn () => feedAll [body 16641])
+    in () end
+
+  (* ---- both ends of a handshake, in memory ---- *)
+
+  val key = CharVector.tabulate (32, fn _ => #"\000")
+  val random = CharVector.tabulate (32, Char.chr)
+
+  val clientConfig : TlsClient.clientConfig =
+    { x25519PrivateKey = key, p256PrivateKey = NONE, clientRandom = random
+    , legacySessionId = "", cipherSuites = [TlsHandshake.suiteTlsAes128GcmSha256]
+    , extensions = [], serverName = "localhost", trustStore = [], now = 0
+    , sigAlgs = [TlsHandshake.sigRsaPssRsaSha256] }
+  fun serverConfig certChain : TlsServer.serverConfig =
+    { x25519PrivateKey = key, p256PrivateKey = NONE, serverRandom = random
+    , cipherSuite = TlsHandshake.suiteTlsAes128GcmSha256, legacySessionId = ""
+    , extensions = [], certChain = certChain, rsaPrivateKeyDer = ""
+    , sigAlg = TlsHandshake.sigRsaPssRsaSha256, now = 0, sigAlgs = [] }
+
+  fun chunks n s =
+    if String.size s <= n then [s]
+    else String.substring (s, 0, n) :: chunks n (String.extract (s, n, NONE))
+
+  fun show HandshakePump.NeedMore = "NeedMore"
+    | show HandshakePump.Done = "Done"
+    | show (HandshakePump.Failed why) = "Failed " ^ why
+
+  (* Feed chunks until the side stops asking for more. *)
+  fun feedAll feed (side, cs) =
+    let
+      fun go ([], side, out, last) = (side, String.concat out, last)
+        | go (c :: rest, side, out, _) =
+            case feed (side, c) of
+                (side, toSend, HandshakePump.NeedMore) =>
+                  go (rest, side, out @ toSend, HandshakePump.NeedMore)
+              | (side, toSend, last) => (side, String.concat (out @ toSend), last)
+    in go (cs, side, [], HandshakePump.NeedMore) end
+
+  (* Run a whole handshake with every stream cut into [n]-octet chunks. *)
+  fun handshake (certChain, n) =
+    let
+      val (client, hello) = HandshakePump.startClient clientConfig
+      val (server, flight, s1) =
+        feedAll HandshakePump.feedServer
+          (HandshakePump.startServer (serverConfig certChain), chunks n hello)
+      val (_, finished, c1) =
+        feedAll HandshakePump.feedClient (client, chunks n flight)
+      val (_, _, s2) = feedAll HandshakePump.feedServer (server, chunks n finished)
+    in [show s1, show c1, show s2] end
+
+  fun runPump () =
+    let
+      val () = section "HandshakePump"
+      val both = ["NeedMore", "Done", "Done"]
+      val () = checkStringList "both sides connect, whole flights" (both, handshake ([], 65536))
+      val () = checkStringList "one octet at a time" (both, handshake ([], 1))
+      val () = checkStringList "3-octet chunks" (both, handshake ([], 3))
+      val () = checkStringList "100-octet chunks" (both, handshake ([], 100))
+
+      val (client, hello) = HandshakePump.startClient clientConfig
+      val start = HandshakePump.startServer (serverConfig [])
+      val (server, flight, _) = feedAll HandshakePump.feedServer (start, [hello])
+      val records = #1 (RecordFramer.feed (RecordFramer.empty, flight))
+      val () = checkInt "the server answers with ServerHello and four more records"
+        (5, List.length records)
+      fun client' cs = show (#3 (feedAll HandshakePump.feedClient (client, cs)))
+      val () = checkString "one record at a time" ("Done", client' records)
+      val () = checkString "records after the server Finished are left alone"
+        ("Done", client' [flight ^ "\023\003\003\000\020aaaaaaaaaaaaaaaaaaaa"])
+      val () = checkString "a corrupted flight fails with bad_record_mac"
+        ("Failed client error alert=14",
+         client' [hd records, "\023\003\003\000\020aaaaaaaaaaaaaaaaaaaa"])
+
+      (* a HelloRetryRequest for secp256r1, then ChangeCipherSpec *)
+      val retry = TlsRecord.encodePlaintext
+        { contentType = TlsRecord.Handshake
+        , fragment = TlsHandshake.encodeMessage
+            { msgType = TlsHandshake.ServerHello
+            , body = TlsHandshake.encodeServerHello
+                { legacyVersion = 0wx0303, random = TlsHandshake.helloRetryRequestRandom
+                , legacySessionId = "", cipherSuite = TlsHandshake.suiteTlsAes128GcmSha256
+                , legacyCompression = 0w0
+                , extensions =
+                    [ {extType = TlsHandshake.extSupportedVersions, data = "\003\004"}
+                    , {extType = TlsHandshake.extKeyShare, data = "\000\023"} ] } } }
+      val changeCipherSpec = "\020\003\003\000\001\001"
+      val (p256Client, _) = HandshakePump.startClient
+        { x25519PrivateKey = key, p256PrivateKey = SOME (CharVector.tabulate (32, fn _ => #"\001"))
+        , clientRandom = random, legacySessionId = ""
+        , cipherSuites = [TlsHandshake.suiteTlsAes128GcmSha256], extensions = []
+        , serverName = "localhost", trustStore = [], now = 0
+        , sigAlgs = [TlsHandshake.sigRsaPssRsaSha256] }
+      fun retried cs =
+        let val (_, out, last) = feedAll HandshakePump.feedClient (p256Client, cs)
+        in show last ^ (if String.isPrefix "\022\003" out then ", ClientHello2 sent" else "") end
+      val () = checkString "HelloRetryRequest and ChangeCipherSpec in one chunk"
+        ("NeedMore, ClientHello2 sent", retried [retry ^ changeCipherSpec])
+      val () = checkString "HelloRetryRequest and ChangeCipherSpec apart"
+        ("NeedMore, ClientHello2 sent", retried [retry, changeCipherSpec])
+
+      fun server' (s, cs) = show (#3 (feedAll HandshakePump.feedServer (s, cs)))
+      val () = checkString "a bad client Finished fails with bad_record_mac"
+        ("Failed server error alert=14",
+         server' (server, ["\023\003\003\000\020aaaaaaaaaaaaaaaaaaaa"]))
+      val () = checkString "part of a ClientHello waits for the rest"
+        ("NeedMore", server' (start, [String.substring (hello, 0, 3)]))
+      val () = checkString "a first record that is not a ClientHello fails"
+        ("Failed malformed ClientHello", server' (start, ["\022\003\003\000\002hi"]))
+      val () = checkString "an oversized record fails"
+        ("Failed record too long", server' (start, ["\022\003\003\255\255"]))
+      val ccs = "\020\003\003\000\001\001"
+      val () = checkString "endless records before Finished hit the byte limit"
+        ("Failed too many bytes before the handshake completed",
+         server' (server, List.tabulate (1100, fn _ =>
+           String.concat (List.tabulate (200, fn _ => ccs)))))
+    in () end
+
   fun run () =
     ( runByteVec ()
     ; runParseVersion ()
     ; runParseArgs ()
+    ; runMissingValues ()
+    ; runShimId ()
+    ; runFramer ()
+    ; runPump ()
     ; Harness.run ()
     )
 end
