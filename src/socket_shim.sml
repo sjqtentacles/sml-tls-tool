@@ -27,10 +27,7 @@ struct
       val ins = BinIO.openIn path
       val v = BinIO.inputAll ins
       val () = BinIO.closeIn ins
-    in
-      CharVector.tabulate (Word8Vector.length v, fn i =>
-        Char.chr (Word8.toInt (Word8Vector.sub (v, i))))
-    end
+    in fromVec v end
 
   (* Optional differential config from the environment:
        TLS_TRUST_DER  path to a DER-encoded trust anchor (added to trustStore)

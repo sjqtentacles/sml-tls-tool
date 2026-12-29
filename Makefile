@@ -75,13 +75,15 @@ verify-identical: $(BIN)/test-mlton $(BIN)/test-poly
 all-tests: test test-poly verify-identical
 
 # ---- TCP socket driver (client/server) ----
-$(BIN)/socket_shim: $(SHIM_MLB) src/socket_shim.sig src/socket_shim.sml \
+$(BIN)/socket_shim: $(SHIM_MLB) src/bytevec.sig src/bytevec.sml \
+                    src/socket_shim.sig src/socket_shim.sml \
                     src/bogoargs.sig src/bogoargs.sml \
                     $(PUMP_SRCS) cli/socket_main.sml | $(BIN)
 	$(MLTON) -output $@ $(SHIM_MLB)
 
 # ---- BoGo shim CLI ----
-$(BIN)/bogo_shim: $(BOGO_MLB) src/socket_shim.sig src/socket_shim.sml \
+$(BIN)/bogo_shim: $(BOGO_MLB) src/bytevec.sig src/bytevec.sml \
+                  src/socket_shim.sig src/socket_shim.sml \
                   src/bogoargs.sig src/bogoargs.sml $(PUMP_SRCS) \
                   src/bogo_shim.sig src/bogo_shim.sml cli/bogo_main.sml | $(BIN)
 	$(MLTON) -output $@ $(BOGO_MLB)

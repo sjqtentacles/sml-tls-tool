@@ -95,10 +95,10 @@ deterministic here is the transport-adjacent code this tool owns:
 - **`src/handshakepump.sig`/`.sml`** — driving a handshake from bytes that
   arrive in arbitrary pieces.
 
-`test/test.sml` (84 assertions) exercises them — round-trips
+`test/test.sml` (90 assertions) exercises them — round-trips
 over all 256 byte values, the `-port` range,
 every recognised flag alone and in combination, unrecognised-flag
-stashing, and a client and a server handshaking in memory over streams cut
+stashing and reporting, and a client and a server handshaking in memory over streams cut
 into pieces — and is held to the same dual-compiler byte-identical bar as
 every other repo in the fleet (`make all-tests`).
 
@@ -136,7 +136,9 @@ roles and first writes its `-shim-id`. `-ipv6` is not supported.
 The shim parses the BoGo CLI flag subset (`-server`/`-client`, `-port`,
 `-min-version`/`-max-version`, `-expect-handshake-success`,
 `-expect-msg`, `-shim-id`) and delegates the handshake to
-`SocketShim`. PORTING.md for the shim protocol:
+`SocketShim`. With any other flag it exits with status 89, which tells the
+runner that the test needs an unimplemented feature; it answers
+`-is-handshaker-supported` with `No`. PORTING.md for the shim protocol:
 <https://boringssl.googlesource.com/boringssl/+/master/ssl/test/PORTING.md>.
 
 ### 3. tlsfuzzer

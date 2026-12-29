@@ -13,7 +13,10 @@
          -expect-handshake-success   expected outcome
          -min-version / -max-version  TLS version bounds
          -cipher ...          cipher selection
-         ... many more; we recognise a starter subset and ignore the rest.
+         -is-handshaker-supported    asks for "Yes" or "No" on stdout
+         ... many more; we recognise a starter subset, and exit 89 when any
+         other flag is given, which tells the runner that the test needs
+         something this shim does not implement.
      - The shim performs the TLS handshake over a real TCP socket (the
        runner wires a loopback port).
      - On success, the shim exits 0; on failure, exits non-zero. A test
@@ -28,8 +31,6 @@
 
 structure BogoShim :> BOGO_SHIM =
 struct
-  exception Shim of string
-
   (* Flag parsing is pure and lives in BogoArgs (see bogoargs.sig); this
      structure only drives the handshake and the stdio/exit-code contract. *)
   open BogoArgs
@@ -59,6 +60,9 @@ struct
                cipherSuite = TlsHandshake.suiteTlsAes128GcmSha256}
     end
 
+  (* The runner's exit status for "not implemented". *)
+  val unimplemented : Word8.word = 0w89
+
   fun main () =
     let
       val args = CommandLine.arguments ()
@@ -66,7 +70,13 @@ struct
                 (TextIO.output (TextIO.stdErr, "bogo-shim: " ^ m ^ "\n");
                  OS.Process.exit OS.Process.failure)
     in
-      (doHandshake a;
+      (case unsupported a of
+           [] => doHandshake a
+         | ["-is-handshaker-supported"] => print "No\n"
+         | flags =>
+             (TextIO.output (TextIO.stdErr,
+                "bogo-shim: unsupported: " ^ String.concatWith " " flags ^ "\n");
+              Posix.Process.exit unimplemented);
        OS.Process.exit OS.Process.success)
       handle e =>
         (TextIO.output (TextIO.stdErr,

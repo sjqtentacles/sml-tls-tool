@@ -94,6 +94,13 @@ struct
             else go rest (pushRest a flag)  (* unknown: stash *)
     in go args defaultArgs end
 
+  fun unsupported (a : args) =
+    let
+      fun drop ("-shim-id" :: _ :: more) = drop more
+        | drop (s :: more) = s :: drop more
+        | drop [] = []
+    in drop (List.rev (#rest a)) end
+
   fun shimIdPreamble (a : args) =
     let
       (* `rest` is reversed, so the value comes before its flag. *)

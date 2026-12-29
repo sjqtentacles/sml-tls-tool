@@ -146,6 +146,25 @@ struct
         (#rest (BogoArgs.parseArgs ["-server", "-async"]) = ["-async"])
     in () end
 
+  fun runUnsupported () =
+    let
+      val () = section "BogoArgs.unsupported"
+      fun flags args = BogoArgs.unsupported (BogoArgs.parseArgs args)
+      val () = check "no flags" (flags [] = [])
+      val () = check "every recognised flag"
+        (flags ["-server", "-client", "-port", "1", "-min-version", "TLS1.3",
+                "-max-version", "TLS1.3", "-expect-handshake-success",
+                "-expect-msg", "m", "-shim-id", "7"] = [])
+      val () = check "unknown flags and values in order"
+        (flags ["-client", "-advertise-alpn", "x", "-port", "1", "-async"]
+         = ["-advertise-alpn", "x", "-async"])
+      val () = check "-shim-id between unknown flags"
+        (flags ["-async", "-shim-id", "7", "-ipv6"] = ["-async", "-ipv6"])
+      val () = check "-is-handshaker-supported"
+        (flags ["-is-handshaker-supported"] = ["-is-handshaker-supported"])
+      val () = check "-shim-id with no value" (flags ["-shim-id"] = ["-shim-id"])
+    in () end
+
   fun runShimId () =
     let
       val () = section "BogoArgs.shimIdPreamble"
@@ -306,6 +325,7 @@ struct
     ; runParseVersion ()
     ; runParseArgs ()
     ; runMissingValues ()
+    ; runUnsupported ()
     ; runShimId ()
     ; runFramer ()
     ; runPump ()
