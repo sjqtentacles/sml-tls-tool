@@ -331,9 +331,13 @@ struct
         case decodePoint publicKey of
           NONE => NONE
         | SOME pt => if isAffineOnCurve pt then SOME pt else NONE
-      (* 2. Parse the DER signature into (r, s). *)
+      (* 2. Parse the DER signature into (r, s).  Two INTEGERs of at most
+            33 content bytes make at most 72 bytes; anything longer is
+            rejected unread, since decoding time is quadratic in length. *)
       val rsOpt =
-        case Asn1.decodeOpt signatureDer of
+        if String.size signatureDer > 72 orelse not (Option.isSome pubPt)
+        then NONE
+        else case Asn1.decodeOpt signatureDer of
           NONE => NONE
         | SOME (Asn1.Seq [Asn1.Int r, Asn1.Int s]) =>
             if B.compare (r, one) = LESS

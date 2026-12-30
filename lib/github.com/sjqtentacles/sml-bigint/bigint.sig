@@ -6,7 +6,8 @@
    (little-endian).  Multiplication uses Karatsuba above a small cutoff and
    schoolbook below it; division is binary long division; GCD is the binary
    (Stein) algorithm; modular exponentiation is square-and-multiply; and
-   primality testing is deterministic Miller-Rabin over fixed witness bases.
+   primality testing is Miller-Rabin over fixed witness bases, with a strong
+   Lucas test added above the range where those bases are proven.
 
    The abstract type is named [int] so the structure reads like an integer
    module.  Parameters whose natural type is the host machine integer are
@@ -64,8 +65,12 @@ sig
   (* [modpow (b, e, m)] is (b^e) mod m for e >= 0 and m > 0; the result is the
      non-negative residue.  Raises [Domain] for negative e, [Div] for m <= 0. *)
   val modpow : int * int * int -> int
-  (* Deterministic Miller-Rabin.  The second argument is the number of fixed
-     small witness bases to try (clamped to the table size). *)
+  (* Fixed-base Miller-Rabin.  The second argument is the number of small prime
+     witness bases (2, 3, ..., 37) to try, clamped to 1..12.  With all 12 the
+     answer is proven correct for n < 318665857834031151167461; from there on a
+     strong Lucas test is run as well (the Baillie-PSW combination), for which
+     no composite that passes is known.  With fewer than 12, [false] is still
+     certain but some composites are reported as prime. *)
   val isProbablePrime : int * int -> bool
 
   (* ---- Integer roots ---- *)

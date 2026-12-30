@@ -18,64 +18,35 @@ struct
          | SOME (records, framer') =>
              k (records, framer', received + String.size bytes))
 
-  (* ---- client ----
+  (* ---- client ---- *)
 
-     [state] is the client before the server's encrypted flight, and [flight]
-     the records of that flight received so far. TlsClient.step does not carry
-     a partial flight from one call to the next, so each new record re-runs it
-     from [state] over the whole flight. *)
-  type client = { state : TlsClient.clientState, flight : string
+  type client = { state : TlsClient.clientState
                 , framer : RecordFramer.t, received : int }
 
-  fun startClient cfg =
-    let val (st, hello) = TlsClient.startHandshake cfg
-    in ({state = st, flight = "", framer = RecordFramer.empty, received = 0}, hello)
-    end
-
-  (* A handshake message longer than one record leaves its record full: 16384
-     octets, the inner type and the tag. Until the rest of it arrives, [step]
-     calls the cut-off message a decode error. *)
-  val decodeError = TlsAlert.alertDescriptionToByte TlsAlert.DecodeError
-  fun fullRecord record = String.size record >= 5 + 16384 + 1 + 16
-
-  (* A server may send one right after a HelloRetryRequest. It means nothing in
-     TLS 1.3 (RFC 8446 5), and [step] skips it only inside the flight. *)
-  fun isChangeCipherSpec record = String.isPrefix "\020" record
+  fun started (st, hello) =
+    ({state = st, framer = RecordFramer.empty, received = 0}, hello)
+  fun startClient cfg = started (TlsClient.startHandshake cfg)
+  fun startClientInsecure cfg = started (TlsClient.startHandshakeInsecure cfg)
 
   fun feedClient (c : client, bytes) =
     let
-      fun client (state, flight, framer, received) =
-        {state = state, flight = flight, framer = framer, received = received}
       fun fail why = (c, [], Failed why)
       fun go (records, framer, received) =
         let
-          fun loop ([], state, flight, out) =
-                (client (state, flight, framer, received), out, NeedMore)
-            | loop (r :: rest, state, flight, out) =
-                if isChangeCipherSpec r
-                   andalso not (Option.isSome (TlsClient.serverHandshakeKey state))
-                then loop (rest, state, flight, out)
-                else
+          fun client state = {state = state, framer = framer, received = received}
+          fun loop ([], state, out) = (client state, out, NeedMore)
+            | loop (r :: rest, state, out) =
                 let
-                  val inFlight = Option.isSome (TlsClient.serverHandshakeKey state)
-                  val input = if inFlight then flight ^ r else r
-                  val (state', toSend) = TlsClient.step (state, input)
+                  val (state', toSend) = TlsClient.step (state, r)
+                  val out = out @ toSend
                 in
-                  if TlsClient.isConnected state' then
-                    (client (state', "", framer, received), out @ toSend, Done)
-                  else
-                    case TlsClient.error state' of
-                        SOME w =>
-                          if inFlight andalso w = decodeError
-                             andalso (not (List.null rest) orelse fullRecord r)
-                          then loop (rest, state, input, out)
-                          else (client (state', "", framer, received), out @ toSend,
-                                Failed ("client error " ^ alertText w))
-                      | NONE =>
-                          if inFlight then loop (rest, state, input, out @ toSend)
-                          else loop (rest, state', "", out @ toSend)
+                  case TlsClient.error state' of
+                      SOME w => (client state', out, Failed ("client error " ^ alertText w))
+                    | NONE =>
+                        if TlsClient.isConnected state' then (client state', out, Done)
+                        else loop (rest, state', out)
                 end
-        in loop (records, #state c, #flight c, []) end
+        in loop (records, #state c, []) end
     in framed (#framer c, #received c, bytes, fail, go) end
 
   (* ---- server ---- *)
@@ -91,7 +62,8 @@ struct
 
   exception Hello of string
 
-  (* The ClientHello record in; ServerHello and the encrypted flight out. *)
+  (* The ClientHello record in; ServerHello and the encrypted flight out, or an
+     alert and a state in error. *)
   fun answerHello (cfg, record) =
     let
       val frag =
@@ -106,7 +78,7 @@ struct
       val (st1, hello) =
         TlsServer.produceServerHello (TlsServer.receiveClientHello body, cfg)
       val (st2, flight) = TlsServer.produceServerFlight (st1, cfg)
-    in (SOME st2, [hello, flight]) end
+    in (SOME st2, List.filter (fn s => s <> "") [hello, flight]) end
 
   fun feedServer (s : server, bytes) =
     let
@@ -120,7 +92,10 @@ struct
                       handle Hello why => ((NONE, []), why)
                            | e => ((NONE, []), "ClientHello: " ^ exnMessage e) of
                      ((SOME st, toSend), _) =>
-                       loop (rest, AwaitFinished st, out @ toSend)
+                       (case TlsServer.error st of
+                            SOME w => (server (AwaitFinished st), out @ toSend,
+                                       Failed ("server error " ^ alertText w))
+                          | NONE => loop (rest, AwaitFinished st, out @ toSend))
                    | ((NONE, _), why) => (server phase, out, Failed why))
             | loop (r :: rest, AwaitFinished st, out) =
                 let

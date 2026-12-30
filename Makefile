@@ -48,6 +48,7 @@ all: $(BIN)/socket_shim $(BIN)/bogo_shim afl-all
 # ---- pure-surface test suite (ByteVec, BogoArgs, RecordFramer, HandshakePump) ----
 PUMP_SRCS := src/recordframer.sig src/recordframer.sml \
              src/handshakepump.sig src/handshakepump.sml \
+             src/testcredentials.sig src/testcredentials.sml \
              $(TLSDIR)/sources.mlb
 TEST_SRCS := src/bytevec.sig src/bytevec.sml src/bogoargs.sig src/bogoargs.sml \
              $(PUMP_SRCS) $(wildcard test/*.sml) $(TEST_MLB)
@@ -75,13 +76,15 @@ verify-identical: $(BIN)/test-mlton $(BIN)/test-poly
 all-tests: test test-poly verify-identical
 
 # ---- TCP socket driver (client/server) ----
-$(BIN)/socket_shim: $(SHIM_MLB) src/socket_shim.sig src/socket_shim.sml \
+$(BIN)/socket_shim: $(SHIM_MLB) src/bytevec.sig src/bytevec.sml \
+                    src/socket_shim.sig src/socket_shim.sml \
                     src/bogoargs.sig src/bogoargs.sml \
                     $(PUMP_SRCS) cli/socket_main.sml | $(BIN)
 	$(MLTON) -output $@ $(SHIM_MLB)
 
 # ---- BoGo shim CLI ----
-$(BIN)/bogo_shim: $(BOGO_MLB) src/socket_shim.sig src/socket_shim.sml \
+$(BIN)/bogo_shim: $(BOGO_MLB) src/bytevec.sig src/bytevec.sml \
+                  src/socket_shim.sig src/socket_shim.sml \
                   src/bogoargs.sig src/bogoargs.sml $(PUMP_SRCS) \
                   src/bogo_shim.sig src/bogo_shim.sml cli/bogo_main.sml | $(BIN)
 	$(MLTON) -output $@ $(BOGO_MLB)

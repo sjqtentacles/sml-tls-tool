@@ -16,6 +16,8 @@ sig
   (* The new client and the ClientHello record to send. May raise whatever
      TlsClient.startHandshake raises. *)
   val startClient : TlsClient.clientConfig -> client * string
+  (* The same without checking the server's certificate chain or name. *)
+  val startClientInsecure : TlsClient.clientConfig -> client * string
   val feedClient : client * string -> client * string list * progress
 
   type server

@@ -24,8 +24,16 @@ struct
       go 0 []
     end
 
+  (* RFC 7468 labels are printable ASCII; a line break in one would forge or
+     break a boundary. *)
+  fun checkLabel label =
+    if List.all (fn c => c >= #" " andalso c <= #"~") (String.explode label)
+    then ()
+    else raise Pem "label contains a non-printable or non-ASCII character"
+
   fun encode {label, der} =
     let
+      val () = checkLabel label
       val body = chunk64 (Base64.encode der)
       val lines =
         (beginPre ^ label ^ suffix) :: body @ [endPre ^ label ^ suffix]
@@ -50,20 +58,41 @@ struct
   val beginLabel = boundaryLabel beginPre
   val endLabel   = boundaryLabel endPre
 
-  (* Strip a single trailing CR so CRLF documents behave like LF ones. *)
-  fun stripCR l =
-    let val n = String.size l in
-      if n > 0 andalso String.sub (l, n - 1) = #"\r"
-      then String.substring (l, 0, n - 1)
-      else l
+  (* Lines may end in CRLF, CR or LF. Splitting at every CR and LF turns a CRLF
+     into an extra empty line, which is ignored both inside and outside a
+     block. Trailing spaces and tabs are not significant. *)
+  fun splitLines s =
+    List.map
+      (Substring.string
+         o Substring.dropr (fn c => c = #" " orelse c = #"\t")
+         o Substring.full)
+      (String.fields (fn c => c = #"\n" orelse c = #"\r") s)
+
+  fun isBase64Char c =
+    Char.isAlphaNum c orelse c = #"+" orelse c = #"/"
+
+  (* Decode a block body: whitespace is skipped, then only the standard
+     alphabet followed by at most two `=` is allowed. (Base64.decode alone
+     would also take the URL alphabet and drop `=` anywhere.) *)
+  fun decodeBody body =
+    let
+      fun isBlank c =
+        c = #" " orelse c = #"\t" orelse c = #"\v" orelse c = #"\f"
+      val text = String.concat (String.tokens isBlank body)
+      val pad = Substring.string
+                  (Substring.dropl isBase64Char (Substring.full text))
+    in
+      if pad = "" orelse pad = "=" orelse pad = "=="
+      then Base64.decode text
+      else NONE
     end
 
   fun decode input =
     let
-      val lines = List.map stripCR (String.fields (fn c => c = #"\n") input)
+      val lines = splitLines input
 
       fun finishBlock label body =
-        case Base64.decode (String.concat (List.rev body)) of
+        case decodeBody (String.concat (List.rev body)) of
             SOME der => {label = label, der = der}
           | NONE => raise Pem ("invalid Base64 body in block " ^ label)
 

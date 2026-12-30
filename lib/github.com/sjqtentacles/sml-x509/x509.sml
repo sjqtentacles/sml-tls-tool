@@ -51,7 +51,7 @@ struct
     { der            : string
     , tbsDer         : string
     , version        : int
-    , serialContent  : string          (* raw INTEGER content octets *)
+    , serialHex      : string          (* magnitude in hex, "-" if negative *)
     , serial         : BigInt.int
     , sigAlg         : sigAlg
     , issuer         : name
@@ -83,8 +83,8 @@ struct
     then raise X509 (what ^ " too large")
     else acc * base + digit
 
-  (* read a DEFINITE length at [pos], before [limit]; returns
-     (length, posAfterLength) *)
+  (* read a definite, minimal (X.690 10.1) length at [pos], before [limit];
+     returns (length, posAfterLength) *)
   fun readLen (s, pos, limit) =
     let val () = if pos >= limit then raise X509 "truncated length" else ()
         val b0 = byteAt (s, pos)
@@ -97,7 +97,12 @@ struct
             val () = if pos + n >= limit then raise X509 "truncated long-form length" else ()
             fun loop (i, acc) =
               if i = n then acc else loop (i + 1, accum ("length", 256, acc, byteAt (s, pos + 1 + i)))
-        in (loop (0, 0), pos + 1 + n) end
+            val len = loop (0, 0)
+        in
+          if len < 0x80 orelse byteAt (s, pos + 1) = 0
+          then raise X509 "length not in its shortest form"
+          else (len, pos + 1 + n)
+        end
     end
 
   (* read one TLV node starting at [pos] and ending no later than [limit] *)
@@ -117,7 +122,11 @@ struct
                     val b = byteAt (s, i)
                     val acc' = accum ("tag number", 128, acc, b mod 128)
                 in if b < 0x80 then (acc', i + 1) else loop (i + 1, acc') end
-          in loop (pos + 1, 0) end
+              val r as (tag, _) = loop (pos + 1, 0)
+          in
+            if tag < 31 orelse byteAt (s, pos + 1) = 0x80
+            then raise X509 "tag number not in its shortest form" else r
+          end
       val (len, contentOff) = readLen (s, idEnd, limit)
       val () = if len > limit - contentOff
                then raise X509 (if limit = String.size s then "length exceeds input"
@@ -144,23 +153,71 @@ struct
           else let val c = readTLVWithin (s, pos, stop) in c :: loop (#endOff c) end
     in loop (#contentOff n) end
 
+  (* ---- tag checks ---- *)
+
+  (* [n] itself, if it has the given universal tag *)
+  fun expect (what, tag, constructed) (n : node) =
+    if #cls n = 0 andalso #tag n = tag andalso #constructed n = constructed
+    then n else raise X509 ("expected " ^ what)
+
+  fun seqOf (s, n) = children (s, expect ("SEQUENCE", 16, true) n)
+
+  (* the single element inside an EXPLICIT context tag *)
+  fun explicitOf (s, n : node) =
+    case (#constructed n, children (s, n)) of
+      (true, [v]) => v
+    | _ => raise X509 "malformed explicit tag"
+
+  (* the element with context tag [t] among OPTIONAL ones *)
+  fun optional t nodes = List.find (fn (k : node) => #tag k = t) nodes
+
+  (* OPTIONAL fields: context tags in ascending order, none over [maxTag] *)
+  fun checkOptionals (what, maxTag) nodes =
+    ignore (List.foldl
+      (fn (k : node, prev) =>
+         if #cls k = 2 andalso #tag k > prev andalso #tag k <= maxTag then #tag k
+         else raise X509 ("unexpected element in " ^ what))
+      ~1 nodes)
+
+  (* the one element that makes up an extension value *)
+  fun whole v =
+    let val n = readTLV (v, 0)
+    in if #endOff n = String.size v then n else raise X509 "trailing bytes" end
+
   (* ---- small primitive decoders over a node ---- *)
 
-  (* unsigned big-endian host int from a node's contents (for small fields) *)
+  (* INTEGER contents: at least one octet, in the shortest form *)
+  fun integerOf (s, n) =
+    let
+      val c = content (s, expect ("INTEGER", 2, false) n)
+      val () = if c = "" then raise X509 "empty INTEGER" else ()
+      val () =
+        if String.size c > 1
+           andalso ((byteAt (c, 0) = 0 andalso byteAt (c, 1) < 0x80)
+                    orelse (byteAt (c, 0) = 0xFF andalso byteAt (c, 1) >= 0x80))
+        then raise X509 "INTEGER not in its shortest form" else ()
+    in c end
+
+  (* non-negative host int from an INTEGER (for small fields) *)
   fun uintOf (s, n) =
-    let val c = content (s, n)
+    let val c = integerOf (s, n)
+        val () = if byteAt (c, 0) >= 0x80 then raise X509 "negative INTEGER" else ()
         fun loop (i, acc) =
           if i >= String.size c then acc
           else loop (i + 1, accum ("INTEGER", 256, acc, byteAt (c, i)))
     in loop (0, 0) end
 
-  fun boolOf (s, n) = String.size (content (s, n)) > 0
-                      andalso byteAt (content (s, n), 0) <> 0
+  (* DER allows only 0x00 and 0xFF (X.690 11.1) *)
+  fun boolOf (s, n) =
+    case content (s, expect ("BOOLEAN", 1, false) n) of
+      "\000" => false
+    | "\255" => true
+    | _ => raise X509 "malformed BOOLEAN"
 
   (* OBJECT IDENTIFIER arcs from a node's contents *)
   fun oidOf (s, n) =
     let
-      val c = content (s, n)
+      val c = content (s, expect ("OBJECT IDENTIFIER", 6, false) n)
       val len = String.size c
       val () = if len = 0 then raise X509 "empty OID" else ()
       fun readSub (j, v) =
@@ -170,6 +227,7 @@ struct
              in if b < 0x80 then (v', j + 1) else readSub (j + 1, v') end
       fun loop (i, acc) =
         if i >= len then List.rev acc
+        else if byteAt (c, i) = 0x80 then raise X509 "OID arc not in its shortest form"
         else let val (v, nx) = readSub (i, 0) in loop (nx, v :: acc) end
       val subs = loop (0, [])
     in
@@ -183,10 +241,35 @@ struct
       | [] => raise X509 "empty OID"
     end
 
-  (* BIT STRING contents (drop the leading unused-bit count octet) *)
+  (* BIT STRING contents as (unused-bit count, octets); DER wants the unused
+     bits to be zero (X.690 11.2.1) *)
   fun bitStringOf (s, n) =
-    let val c = content (s, n)
-    in if String.size c = 0 then "" else String.extract (c, 1, NONE) end
+    let val c = content (s, expect ("BIT STRING", 3, false) n)
+        val () = if c = "" then raise X509 "empty BIT STRING" else ()
+        val unused = byteAt (c, 0)
+        val last = byteAt (c, String.size c - 1)
+        fun pow2 0 = 1 | pow2 k = 2 * pow2 (k - 1)
+    in
+      if unused > 7 orelse (unused > 0 andalso String.size c = 1)
+         orelse (unused > 0 andalso last mod pow2 unused <> 0)
+      then raise X509 "malformed BIT STRING"
+      else (unused, String.extract (c, 1, NONE))
+    end
+
+  (* a BIT STRING as octets.  Signatures and keys have no unused bits; if there
+     are some, the bits are shifted right over them, as a number, so that such a
+     signature is not taken for the one with whole octets *)
+  fun octetsOf (s, n) =
+    let
+      val (unused, octets) = bitStringOf (s, n)
+      fun pow2 0 = 1 | pow2 k = 2 * pow2 (k - 1)
+      val low = pow2 unused
+      fun shifted i =
+        let val above = if i = 0 then 0 else byteAt (octets, i - 1) mod low
+        in Char.chr (above * (256 div low) + byteAt (octets, i) div low) end
+    in
+      if unused = 0 then octets else CharVector.tabulate (String.size octets, shifted)
+    end
 
   val b256 = BigInt.fromInt 256
   fun bigUnsigned bytes =
@@ -201,6 +284,118 @@ struct
         fun hx c = let val x = Char.ord c
                    in String.implode [String.sub (d, x div 16), String.sub (d, x mod 16)] end
     in String.concat (List.map hx (String.explode s)) end
+
+  (* An INTEGER of any size: its value, and the hex of its magnitude with a
+     "-" in front if it is negative. *)
+  fun bigIntegerOf (s, n) =
+    let
+      val c = integerOf (s, n)
+      val negative = byteAt (c, 0) >= 0x80
+      (* two's complement: invert every octet and add 1 *)
+      fun negate (b, (carry, acc)) =
+        let val v = 255 - Char.ord b + carry
+        in (v div 256, Char.chr (v mod 256) :: acc) end
+      val mag = if negative
+                then String.implode (#2 (List.foldr negate (1, []) (String.explode c)))
+                else c
+      val mag = if String.size mag > 1 andalso byteAt (mag, 0) = 0
+                then String.extract (mag, 1, NONE) else mag
+      val value = bigUnsigned mag
+    in
+      if negative
+      then (BigInt.sub (BigInt.fromInt 0, value), "-" ^ toHexLower mag)
+      else (value, toHexLower mag)
+    end
+
+  (* ===================== strings ===================== *)
+
+  (* UTF-8 encoding of a code point; X509 if there is none *)
+  fun utf8 cp =
+    let
+      fun enc (lead, k) =
+        let fun tail 0 = [] | tail i = 0x80 + (cp div pow64 (i - 1)) mod 64 :: tail (i - 1)
+        in String.implode (List.map Char.chr (lead + cp div pow64 k :: tail k)) end
+      and pow64 0 = 1 | pow64 i = 64 * pow64 (i - 1)
+    in
+      if cp < 0x80 then String.str (Char.chr cp)
+      else if cp < 0x800 then enc (0xC0, 1)
+      else if cp >= 0xD800 andalso cp <= 0xDFFF then raise X509 "surrogate in a string"
+      else if cp < 0x10000 then enc (0xE0, 2)
+      else if cp < 0x110000 then enc (0xF0, 3)
+      else raise X509 "code point out of range in a string"
+    end
+
+  (* big-endian units of [w] octets *)
+  fun units (w, c) =
+    if String.size c mod w <> 0 then raise X509 "truncated string"
+    else List.tabulate (String.size c div w, fn i =>
+           Word8Vector.foldl (fn (b, acc) => accum ("character", 256, acc, Word8.toInt b)) 0
+             (Byte.stringToBytes (String.substring (c, i * w, w))))
+
+  (* UTF-16 code units to UTF-8 *)
+  fun fromUtf16 (hi :: lo :: rest) =
+        if hi >= 0xD800 andalso hi <= 0xDBFF andalso lo >= 0xDC00 andalso lo <= 0xDFFF
+        then utf8 (0x10000 + (hi - 0xD800) * 1024 + (lo - 0xDC00)) :: fromUtf16 rest
+        else utf8 hi :: fromUtf16 (lo :: rest)
+    | fromUtf16 us = List.map utf8 us
+
+  fun isUtf8 c =
+    let
+      val n = String.size c
+      fun go i =
+        if i >= n then true
+        else
+          let
+            val b = byteAt (c, i)
+            (* k more octets, for a code point of at least [least] *)
+            fun seq (k, first, least) =
+              let
+                fun loop (j, cp) =
+                  if j > k then SOME cp
+                  else let val x = byteAt (c, i + j)
+                       in if x div 64 = 2 then loop (j + 1, cp * 64 + x mod 64) else NONE end
+              in
+                i + k < n
+                andalso (case loop (1, first) of
+                           SOME cp => cp >= least andalso cp < 0x110000
+                                      andalso (cp < 0xD800 orelse cp > 0xDFFF)
+                         | NONE => false)
+                andalso go (i + k + 1)
+              end
+          in
+            if b < 0x80 then go (i + 1)
+            else if b < 0xC0 then false
+            else if b < 0xE0 then seq (1, b - 0xC0, 0x80)
+            else if b < 0xF0 then seq (2, b - 0xE0, 0x800)
+            else if b < 0xF8 then seq (3, b - 0xF0, 0x10000)
+            else false
+          end
+    in go 0 end
+
+  (* X.680 leaves "@", "_", "*", "&" and other ASCII symbols out of
+     PrintableString, but certificates in use have them; only control
+     characters and octets over 7E are refused *)
+  fun isPrintable c = c >= #" " andalso c <= #"~"
+
+  (* An attribute value as UTF-8.  TeletexString is read as Latin-1, which is
+     what issuers put there.  Types that are not strings stay raw. *)
+  fun stringOf (s, n : node) =
+    let
+      val c = content (s, n)
+      fun valid (what, ok) = if ok then c else raise X509 ("malformed " ^ what)
+      val prim = #cls n = 0 andalso not (#constructed n)
+    in
+      if not prim then c
+      else
+        case #tag n of
+          12 => valid ("UTF8String", isUtf8 c)
+        | 19 => valid ("PrintableString", CharVector.all isPrintable c)
+        | 22 => valid ("IA5String", CharVector.all Char.isAscii c)
+        | 20 => String.translate (utf8 o Char.ord) c
+        | 28 => String.concat (List.map utf8 (units (4, c)))
+        | 30 => String.concat (fromUtf16 (units (2, c)))
+        | _ => c
+    end
 
   (* ===================== OID tables ===================== *)
 
@@ -222,16 +417,18 @@ struct
 
   fun parseName (s, nameNode) : name =
     let
-      val rdns = children (s, nameNode)              (* each is a SET *)
+      val rdns = seqOf (s, nameNode)
       fun fromAtv atvNode =
-        case children (s, atvNode) of
-          (oidN :: valN :: _) => { oid = oidOf (s, oidN), value = content (s, valN) }
+        case seqOf (s, atvNode) of
+          [oidN, valN] => { oid = oidOf (s, oidN), value = stringOf (s, valN) }
         | _ => raise X509 "malformed AttributeTypeAndValue"
-      fun fromSet setNode = List.map fromAtv (children (s, setNode))
+      fun fromSet setNode = List.map fromAtv (children (s, expect ("SET", 17, true) setNode))
     in List.concat (List.map fromSet rdns) end
 
   fun parseTime (s, tNode) : time =
     let
+      val () = if #cls tNode = 0 andalso not (#constructed tNode) then ()
+               else raise X509 "unexpected time type"
       val c = content (s, tNode)
       fun d2 i = (byteAt (c, i) - 48) * 10 + (byteAt (c, i + 1) - 48)
       (* DER requires exactly [n] digits and a final Z (RFC 5280 4.1.2.5) *)
@@ -265,8 +462,8 @@ struct
     end
 
   fun parseValidity (s, vNode) : validity =
-    case children (s, vNode) of
-      (nb :: na :: _) => { notBefore = parseTime (s, nb), notAfter = parseTime (s, na) }
+    case seqOf (s, vNode) of
+      [nb, na] => { notBefore = parseTime (s, nb), notAfter = parseTime (s, na) }
     | _ => raise X509 "malformed Validity"
 
   (* RSASSA-PSS-params (RFC 4055): the hash and salt length, with the RFC
@@ -275,20 +472,16 @@ struct
      an MGF1 hash that differs from the message hash, or another trailer. *)
   fun parsePssParams (s, paramsNode) =
     let
-      val kids = children (s, paramsNode)
+      val kids = seqOf (s, paramsNode)
+      val () = checkOptionals ("RSASSA-PSS-params", 3) kids
       (* the single element inside the EXPLICIT tag [t], if present *)
-      fun field t =
-        case List.find (fn k => #cls k = 2 andalso #tag k = t) kids of
-          NONE => NONE
-        | SOME k => (case children (s, k) of
-                       [v] => SOME v
-                     | _ => raise X509 "malformed RSASSA-PSS-params")
+      fun field t = Option.map (fn k => explicitOf (s, k)) (optional t kids)
       fun hashOf algNode =
-        case children (s, algNode) of
+        case seqOf (s, algNode) of
           (oidN :: _) => hashOfOid (oidOf (s, oidN))
         | [] => raise X509 "malformed AlgorithmIdentifier"
       fun mgfHashOf algNode =
-        case children (s, algNode) of
+        case seqOf (s, algNode) of
           [oidN, hashN] =>
             if oidOf (s, oidN) = [1,2,840,113549,1,1,8] then hashOf hashN else NONE
         | _ => NONE
@@ -303,9 +496,16 @@ struct
       | NONE => NONE
     end
 
+  (* AlgorithmIdentifier: the OID node and the optional parameters *)
+  fun algorithmOf (s, algNode) =
+    case seqOf (s, algNode) of
+      [oidN] => (oidN, NONE)
+    | [oidN, params] => (oidN, SOME params)
+    | _ => raise X509 "malformed AlgorithmIdentifier"
+
   fun parseSigAlg (s, algNode) : sigAlg =
-    case children (s, algNode) of
-      (oidN :: rest) =>
+    case algorithmOf (s, algNode) of
+      (oidN, params) =>
         let val oid = oidOf (s, oidN)
         in
           if oid = [1,2,840,113549,1,1,5]  then Sha1WithRsa
@@ -313,53 +513,55 @@ struct
           else if oid = [1,2,840,113549,1,1,12] then Sha384WithRsa
           else if oid = [1,2,840,113549,1,1,13] then Sha512WithRsa
           else if oid = [1,2,840,113549,1,1,10] then
-            (case rest of
-               (p :: _) => (case parsePssParams (s, p) of
-                              SOME ps => RsaPss ps
-                            | NONE => UnknownSigAlg oid)
-             | [] => RsaPss { hash = Rsa.SHA1, saltLen = 20 })
+            (case params of
+               SOME p => (case parsePssParams (s, p) of
+                            SOME ps => RsaPss ps
+                          | NONE => UnknownSigAlg oid)
+             | NONE => RsaPss { hash = Rsa.SHA1, saltLen = 20 })
           else if oid = [1,2,840,10045,4,3,2] then EcdsaWithSha256
           else if oid = [1,2,840,10045,4,3,3] then EcdsaWithSha384
           else if oid = [1,2,840,10045,4,3,4] then EcdsaWithSha512
           else if oid = [1,3,101,112] then Ed25519Sig
           else UnknownSigAlg oid
         end
-    | _ => raise X509 "malformed AlgorithmIdentifier"
 
   fun parseKeyAlg (s, spkiNode) : keyAlg =
-    case children (s, spkiNode) of
-      (algN :: _) =>
-        (case children (s, algN) of
-           (oidN :: rest) =>
+    case seqOf (s, spkiNode) of
+      [algN, keyN] =>
+        (case algorithmOf (s, algN) of
+           (oidN, params) =>
              let val oid = oidOf (s, oidN)
+                 val _ = octetsOf (s, keyN)
              in
                if oid = [1,2,840,113549,1,1,1] then RsaKey
                else if oid = [1,2,840,10045,2,1] then
-                 (case rest of
-                    (p :: _) => (EcKey (oidOf (s, p)) handle _ => EcKey [])
-                  | [] => EcKey [])
+                 (case params of
+                    SOME p => (EcKey (oidOf (s, p)) handle X509 _ => EcKey [])
+                  | NONE => EcKey [])
                else if oid = [1,3,101,112] then Ed25519Key
                else UnknownKeyAlg oid
-             end
-         | _ => raise X509 "malformed SPKI algorithm")
+             end)
     | _ => raise X509 "malformed SubjectPublicKeyInfo"
 
   fun parseExtensions (s, extsSeqNode) : extension list =
     let
       fun fromExt extNode =
-        case children (s, extNode) of
-          (oidN :: rest) =>
-            let
-              val oid = oidOf (s, oidN)
-              val (critical, valNode) =
-                case rest of
-                  (b :: v :: _) => if #tag b = 1 andalso #cls b = 0
-                                   then (boolOf (s, b), v) else (false, b)
-                | (v :: _) => (false, v)
-                | [] => raise X509 "extension missing value"
-            in { oid = oid, critical = critical, value = content (s, valNode) } end
-        | _ => raise X509 "malformed Extension"
-    in List.map fromExt (children (s, extsSeqNode)) end
+        let
+          val (oidN, critical, valNode) =
+            case seqOf (s, extNode) of
+              [oidN, v] => (oidN, false, v)
+            | [oidN, b, v] => (oidN, boolOf (s, b), v)
+            | _ => raise X509 "malformed Extension"
+        in { oid = oidOf (s, oidN), critical = critical
+           , value = content (s, expect ("OCTET STRING", 4, false) valNode) } end
+      (* RFC 5280 4.2: at most one instance of each extension *)
+      fun checkUnique [] = ()
+        | checkUnique ((e : extension) :: rest) =
+            if List.exists (fn (e' : extension) => #oid e' = #oid e) rest
+            then raise X509 "repeated extension" else checkUnique rest
+      val exts = List.map fromExt (seqOf (s, extsSeqNode))
+      val () = checkUnique exts
+    in exts end
 
   (* ===================== top-level parse ===================== *)
 
@@ -368,25 +570,24 @@ struct
       val certN = readTLV (der, 0)
       val () = if #endOff certN <> String.size der then raise X509 "trailing bytes" else ()
       val (tbsN, algN, sigN) =
-        case children (der, certN) of
-          (a :: b :: c :: _) => (a, b, c)
+        case seqOf (der, certN) of
+          [a, b, c] => (a, b, c)
         | _ => raise X509 "Certificate is not a 3-element SEQUENCE"
 
       val tbsDer = raw (der, tbsN)
       val sigAlg = parseSigAlg (der, algN)
-      val signatureValue = bitStringOf (der, sigN)
+      val signatureValue = octetsOf (der, sigN)
 
-      val tbsKids = children (der, tbsN)
+      val tbsKids = seqOf (der, tbsN)
       (* optional [0] EXPLICIT version *)
       val (version, afterVer) =
         case tbsKids of
           (k :: ks) =>
             if #cls k = 2 andalso #tag k = 0 then
-              (case children (der, k) of
-                 (vN :: _) => (uintOf (der, vN), ks)
-               | [] => (0, ks))
+              (uintOf (der, explicitOf (der, k)), ks)
             else (0, tbsKids)
         | [] => raise X509 "empty tbsCertificate"
+      val () = if version > 2 then raise X509 "unknown certificate version" else ()
 
       val (serialN, issuerN, validN, subjectN, spkiN, moreKids) =
         case afterVer of
@@ -398,25 +599,22 @@ struct
             else raise X509 "signature algorithm mismatch"
         | _ => raise X509 "tbsCertificate missing required fields"
 
-      val serialContent = content (der, serialN)
-      (* magnitude (strip a single leading 0x00 sign octet) for hex + value *)
-      val serialMag =
-        if String.size serialContent > 1 andalso byteAt (serialContent, 0) = 0
-        then String.extract (serialContent, 1, NONE) else serialContent
+      val (serial, serialHex) = bigIntegerOf (der, serialN)
 
+      (* issuerUniqueID [1], subjectUniqueID [2], extensions [3] *)
+      val () = checkOptionals ("tbsCertificate", 3) moreKids
       val extensions =
-        case List.find (fn k => #cls k = 2 andalso #tag k = 3) moreKids of
+        case optional 3 moreKids of
           SOME ext3 =>
-            (case children (der, ext3) of
-               (seqN :: _) => parseExtensions (der, seqN)
-             | [] => [])
+            if version = 2 then parseExtensions (der, explicitOf (der, ext3))
+            else raise X509 "extensions in a certificate that is not v3"
         | NONE => []
     in
       { der = der
       , tbsDer = tbsDer
       , version = version
-      , serialContent = serialContent
-      , serial = bigUnsigned serialMag
+      , serialHex = serialHex
+      , serial = serial
       , sigAlg = sigAlg
       , issuer = parseName (der, issuerN)
       , issuerDer = raw (der, issuerN)
@@ -482,11 +680,7 @@ struct
 
   fun version (c : cert) = #version c
   fun serialNumber (c : cert) = #serial c
-  fun serialHex (c : cert) =
-    let val m = #serialContent c
-        val m = if String.size m > 1 andalso byteAt (m, 0) = 0
-                then String.extract (m, 1, NONE) else m
-    in toHexLower m end
+  fun serialHex (c : cert) = #serialHex c
   fun signatureAlg (c : cert) = #sigAlg c
   fun issuer (c : cert) = #issuer c
   fun subject (c : cert) = #subject c
@@ -513,16 +707,17 @@ struct
       NONE => NONE
     | SOME e =>
         let val v = #value e
-            val seqN = readTLV (v, 0)
-            val kids = children (v, seqN)
-            val ca = case kids of
-                       (b :: _) => if #tag b = 1 then boolOf (v, b) else false
-                     | [] => false
-            val pathLen =
-              case List.find (fn k => #tag k = 2 andalso #cls k = 0) kids of
-                SOME iN => SOME (uintOf (v, iN))
-              | NONE => NONE
-        in SOME { ca = ca, pathLen = pathLen } end
+            fun pathLenOf [] = NONE
+              | pathLenOf [iN] = SOME (uintOf (v, iN))
+              | pathLenOf _ = raise X509 "malformed BasicConstraints"
+        in
+          case seqOf (v, whole v) of
+            (kids as (b : node) :: rest) =>
+              if #tag b = 1
+              then SOME { ca = boolOf (v, b), pathLen = pathLenOf rest }
+              else SOME { ca = false, pathLen = pathLenOf kids }
+          | [] => SOME { ca = false, pathLen = NONE }
+        end
         handle _ => NONE
 
   fun isCA (c : cert) =
@@ -534,13 +729,12 @@ struct
     | SOME e =>
         let
           val v = #value e
-          val bsN = readTLV (v, 0)
-          val bits = content (v, bsN)               (* unused-count + bytes *)
+          val (_, bits) = bitStringOf (v, whole v)
           val names = [ "digitalSignature", "nonRepudiation", "keyEncipherment"
                       , "dataEncipherment", "keyAgreement", "keyCertSign"
                       , "cRLSign", "encipherOnly", "decipherOnly" ]
           fun bitSet i =
-            let val byteIdx = 1 + (i div 8)        (* +1 to skip unused-count *)
+            let val byteIdx = i div 8
             in byteIdx < String.size bits
                andalso (byteAt (bits, byteIdx) div (Word.toInt (Word.<< (0w1, Word.fromInt (7 - (i mod 8)))))) mod 2 = 1
             end
@@ -555,7 +749,6 @@ struct
     | SOME e =>
         let
           val v = #value e
-          val seqN = readTLV (v, 0)
           fun nameOf oid =
             if oid = [1,3,6,1,5,5,7,3,1] then "serverAuth"
             else if oid = [1,3,6,1,5,5,7,3,2] then "clientAuth"
@@ -564,7 +757,7 @@ struct
             else if oid = [1,3,6,1,5,5,7,3,8] then "timeStamping"
             else if oid = [1,3,6,1,5,5,7,3,9] then "OCSPSigning"
             else String.concatWith "." (List.map Int.toString oid)
-        in List.map (fn k => nameOf (oidOf (v, k))) (children (v, seqN)) end
+        in List.map (fn k => nameOf (oidOf (v, k))) (seqOf (v, whole v)) end
         handle _ => []
 
   fun dnsNames (c : cert) =
@@ -572,24 +765,25 @@ struct
       NONE => []
     | SOME e =>
         let val v = #value e
-            val seqN = readTLV (v, 0)
         in List.map (fn k => content (v, k))
-             (List.filter (fn k => #cls k = 2 andalso #tag k = 2) (children (v, seqN)))
+             (List.filter (fn k => #cls k = 2 andalso #tag k = 2) (seqOf (v, whole v)))
         end
         handle _ => []
 
   fun subjectKeyId (c : cert) =
     case findExtension c oidSubjectKeyId of
       NONE => NONE
-    | SOME e => (SOME (content (#value e, readTLV (#value e, 0))) handle _ => NONE)
+    | SOME e => 
+        let val v = #value e
+        in SOME (content (v, expect ("OCTET STRING", 4, false) (whole v))) end
+        handle _ => NONE
 
   fun authorityKeyId (c : cert) =
     case findExtension c oidAuthKeyId of
       NONE => NONE
     | SOME e =>
         let val v = #value e
-            val seqN = readTLV (v, 0)
-        in case List.find (fn k => #cls k = 2 andalso #tag k = 0) (children (v, seqN)) of
+        in case List.find (fn k => #cls k = 2 andalso #tag k = 0) (seqOf (v, whole v)) of
              SOME k => SOME (content (v, k))
            | NONE => NONE
         end

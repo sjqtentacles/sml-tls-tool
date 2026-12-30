@@ -16,7 +16,8 @@
 signature BOGO_SHIM =
 sig
   (* Run the BoGo shim main loop: read commands from stdin, write
-     responses to stdout, exit 0 on success / non-zero on failure.
+     responses to stdout, exit 0 on success / non-zero on failure (89 when
+     the test needs a flag this shim does not implement).
      Intended to be invoked as `main ()` from a top-level program. *)
   val main : unit -> unit
 end

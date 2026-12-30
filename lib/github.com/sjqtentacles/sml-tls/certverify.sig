@@ -28,8 +28,18 @@ sig
          A4 `sml-p256` once wired, otherwise `Invalid UnsupportedCertificate`),
        - validity dates against the injected `now`,
        - hostname/SAN matching incl. wildcard rules (RFC 6125),
-       - KeyUsage / EKU / BasicConstraints / pathLenConstraint (RFC 5280),
-       - `sigAlgs` enforcement (§4.2.3). *)
+       - KeyUsage / EKU / BasicConstraints / pathLenConstraint /
+         NameConstraints (RFC 5280); any other critical extension, except
+         the policy ones that cannot make a path fail, is
+         `Invalid UnsupportedCertificate`,
+       - no MD5 or SHA-1 signature (`Invalid BadCertificate`),
+       - `sigAlgs` enforcement (§4.2.3): the leaf's signature algorithm must
+         be listed, by its RFC 8446 code. A sha256WithRSAEncryption
+         certificate needs rsa_pkcs1_sha256 (0x0401), an RSASSA-PSS one
+         rsa_pss_rsae_sha256 (0x0804) or rsa_pss_pss_sha256 (0x0809).
+     A certificate counts as a trust anchor only if its DER is in `trust`.
+     Of the anchor's own extensions only BasicConstraints, KeyUsage and
+     NameConstraints are looked at, and its signature algorithm may be any. *)
   val verifyChain : {chain    : string list,      (* leaf-first DER       *)
                      trust    : trustStore,
                      hostname : string,

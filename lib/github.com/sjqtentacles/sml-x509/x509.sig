@@ -57,7 +57,9 @@ sig
 
      A Name is a sequence of relative distinguished names; we flatten it to the
      list of its attribute/value pairs in order.  [oid] is the attribute type
-     (e.g. 2.5.4.3 = commonName) and [value] the decoded directory-string. *)
+     (e.g. 2.5.4.3 = commonName) and [value] the decoded directory-string, in
+     UTF-8 whatever string type the certificate used (TeletexString is read as
+     Latin-1).  A value that is not a string is its raw contents. *)
   type attribute = { oid : int list, value : string }
   type name = attribute list
   (* The first commonName (2.5.4.3) attribute, if any. *)
@@ -96,7 +98,9 @@ sig
   type cert
 
   (* Decode a single DER certificate; raises [X509] on malformed input,
-     including an OID arc or small integer over 2^31 - 1.  RSASSA-PSS with
+     including encodings that are not DER, a wrong ASN.1 type or an unexpected
+     element, a repeated extension, a version over v3, extensions below v3, and
+     an OID arc or small integer over 2^31 - 1.  RSASSA-PSS with
      parameters that cannot be verified here (another hash, or an MGF1 hash that
      differs from the message hash) reads as [UnknownSigAlg]. *)
   val parse : string -> cert
@@ -108,7 +112,9 @@ sig
   val version          : cert -> int
   val serialNumber     : cert -> BigInt.int
   (* Serial as lowercase hex (big-endian, no sign byte), matching the usual
-     "openssl x509 -serial" digits in lower case. *)
+     "openssl x509 -serial" digits in lower case.  RFC 5280 forbids negative
+     serials but asks readers to cope with them: they come out negative, with a
+     "-" before the hex. *)
   val serialHex        : cert -> string
   val signatureAlg     : cert -> sigAlg
   val issuer           : cert -> name
@@ -125,7 +131,8 @@ sig
   (* The verbatim DER of the subjectPublicKeyInfo (suitable for
      [Rsa.decodeSpkiDer]). *)
   val subjectPublicKeyInfoDer : cert -> string
-  (* The signature BIT STRING contents (the signature value bytes). *)
+  (* The signature BIT STRING contents (the signature value bytes), shifted
+     right if the BIT STRING does not hold whole octets. *)
   val signatureValue   : cert -> string
 
   (* ---- public key ---- *)

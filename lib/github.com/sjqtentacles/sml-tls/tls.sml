@@ -31,6 +31,8 @@ struct
     | byteToContentType 0w23 = SOME ApplicationData
     | byteToContentType _    = NONE
 
+  exception Tls of string
+
   (* 0x0303 -- TLS 1.2 legacy record version, used on the wire even for 1.3. *)
   val legacyVersion : Word16.word = 0wx0303
 
@@ -41,6 +43,8 @@ struct
   fun encodePlaintext {contentType, fragment} =
     let
       val n = String.size fragment
+      val () = if n <= 65535 then ()
+               else raise Tls "encodePlaintext: fragment over 65535 bytes"
       val hdr = String.implode [
         Byte.byteToChar (contentTypeToByte contentType),
         Byte.byteToChar (Word8.fromLarge (Word16.toLarge (Word16.>> (legacyVersion, 0w8)))),
@@ -52,7 +56,12 @@ struct
       hdr ^ fragment
     end
 
-  fun decodePlaintext s =
+  (* RFC 8446 §5.1 / §5.2 length limits. *)
+  val maxPlaintextLen = 16384
+  val maxCiphertextLen = 16384 + 256
+
+  (* The version field "MUST be ignored for all purposes" (§5.1). *)
+  fun decodeRecord s =
     if String.size s < 5 then NONE
     else
       let
@@ -77,11 +86,31 @@ struct
   fun encodeCiphertext {contentType, encryptedRecord} =
     encodePlaintext {contentType = contentType, fragment = encryptedRecord}
 
+  fun decodePlaintext s =
+    case decodeRecord s of
+        SOME (r, rest) =>
+          if String.size (#fragment r) > maxPlaintextLen then NONE
+          else SOME (r, rest)
+      | NONE => NONE
+
+  fun needsMore s =
+    let
+      val n = String.size s
+      fun at i = Char.ord (String.sub (s, i))
+    in
+      n = 0 orelse
+      (Option.isSome (byteToContentType (Byte.charToByte (String.sub (s, 0))))
+       andalso
+       (n < 5 orelse
+        let val len = at 3 * 256 + at 4
+        in len <= maxCiphertextLen andalso n < 5 + len end))
+    end
+
   fun decodeCiphertext s =
     Option.map
       (fn ({contentType, fragment}, rest) =>
           ({contentType = contentType, encryptedRecord = fragment}, rest))
-      (decodePlaintext s)
+      (decodeRecord s)
 end
 
 structure TlsAlert :> TLS_ALERT =
@@ -247,10 +276,18 @@ struct
 
   type handshakeMessage = {msgType : handshakeType, body : string}
 
+  exception Tls of string
+
+  (* A vector longer than its length field can say must not be encoded with a
+     wrapped length. *)
+  fun checkLen (what, n, max) =
+    if n <= max then () else raise Tls (what ^ " too long")
+
   (* 1-byte type, 3-byte big-endian length, body. *)
   fun encodeMessage {msgType, body} =
     let
       val n = String.size body
+      val () = checkLen ("handshake message", n, 16777215)
       val hdr = String.implode [
         Byte.byteToChar (handshakeTypeToByte msgType),
         Byte.byteToChar (Word8.fromInt ((n div 65536) mod 256)),
@@ -284,6 +321,16 @@ struct
                 end
       end
 
+  fun needsMore s =
+    let
+      val n = String.size s
+      fun at i = Char.ord (String.sub (s, i))
+    in
+      n = 0 orelse
+      (Option.isSome (byteToHandshakeType (Byte.charToByte (String.sub (s, 0))))
+       andalso (n < 4 orelse n < 4 + at 1 * 65536 + at 2 * 256 + at 3))
+    end
+
   (* ---- Extensions (§4.2) ---- *)
   type extension = {extType : Word16.word, data : string}
 
@@ -300,6 +347,7 @@ struct
   fun encodeExtensions exts =
     let
       val total = List.foldl (fn ({data, ...}, n) => n + 4 + String.size data) 0 exts
+      val () = checkLen ("extensions", total, 65535)
       val header = word16ToBytes (Word16.fromInt total)
       fun one {extType, data} =
         word16ToBytes extType ^ word16ToBytes (Word16.fromInt (String.size data)) ^ data
@@ -307,15 +355,15 @@ struct
       header ^ String.concat (List.map one exts)
     end
 
+  (* The extension block must be exactly `s`: no bytes after it. *)
   fun decodeExtensions s =
     if String.size s < 2 then NONE
     else
       let
         val total = Word16.toInt (bytesToWord16
           (Byte.charToByte (String.sub (s, 0)), Byte.charToByte (String.sub (s, 1))))
-        exception Bad
         fun loop (i, acc) =
-          if i >= 2 + total then SOME (List.rev acc)
+          if i = 2 + total then SOME (List.rev acc)
           else
             if i + 4 > String.size s then NONE
             else
@@ -332,8 +380,8 @@ struct
                   in loop (i + 4 + dl, {extType = et, data = d} :: acc) end
               end
       in
-        if String.size s < 2 + total then NONE
-        else (loop (2, []) handle Bad => NONE)
+        if String.size s <> 2 + total then NONE
+        else loop (2, [])
       end
 
   val extServerName          : Word16.word = 0wx0000
@@ -368,6 +416,7 @@ struct
   fun encodeWord16List ws =
     let
       val total = List.length ws * 2
+      val () = checkLen ("cipher suites", total, 65534)
       val body = String.concat (List.map word16ToBytes ws)
     in
       word16ToBytes (Word16.fromInt total) ^ body
@@ -376,6 +425,7 @@ struct
   fun encodeWord8List ws =
     let
       val total = List.length ws
+      val () = checkLen ("compression methods", total, 255)
       val body = String.implode (List.map Byte.byteToChar ws)
     in
       String.str (Char.chr total) ^ body
@@ -385,6 +435,7 @@ struct
                          cipherSuites, legacyCompression, extensions} =
     let
       val sessionIdLen = String.size legacySessionId
+      val () = checkLen ("legacy_session_id", sessionIdLen, 255)
       val sessionIdBytes = String.str (Char.chr sessionIdLen) ^ legacySessionId
       val extBlock = encodeExtensions extensions
     in
@@ -421,6 +472,7 @@ struct
         val legacySessionId = sub (sidStart, sidLen)
         val csStart = sidStart + sidLen
         val csTotal = Word16.toInt (w16 csStart)
+        val () = if csTotal mod 2 = 0 then () else raise Bad
         val csCount = csTotal div 2
         val csBodyStart = csStart + 2
         fun readCS (i, 0, acc) = (List.rev acc, i)
@@ -463,6 +515,7 @@ struct
                          cipherSuite, legacyCompression, extensions} =
     let
       val sessionIdLen = String.size legacySessionId
+      val () = checkLen ("legacy_session_id", sessionIdLen, 255)
       val extBlock = encodeExtensions extensions
     in
       word16ToBytes legacyVersion
@@ -553,11 +606,13 @@ struct
       (* RFC 8446 sec 4.4.2: certificate_request_context is opaque<0..2^8-1>,
          i.e. a SINGLE-byte length prefix (not 3 bytes). *)
       val ctxLen = String.size certificateRequestContext
-      val ctx = String.str (Char.chr (ctxLen mod 256)) ^ certificateRequestContext
+      val () = checkLen ("certificate_request_context", ctxLen, 255)
+      val ctx = String.str (Char.chr ctxLen) ^ certificateRequestContext
       fun oneEntry {certData, extensions} =
         len3 (String.size certData) ^ certData ^ encodeExtensions extensions
       val entries = String.concat (List.map oneEntry certificateList)
       val entriesLen = String.size entries
+      val () = checkLen ("certificate list", entriesLen, 16777215)
     in
       ctx ^ len3 entriesLen ^ entries
     end
@@ -582,7 +637,7 @@ struct
                 case readLen3 (s, listStart) of
                     NONE => NONE
                   | SOME (total, i') =>
-                      if i' + total > len then NONE
+                      if i' + total <> len then NONE
                       else
                         let
                           val block = String.substring (s, i', total)
@@ -599,17 +654,24 @@ struct
                                         val certData = String.substring (block, certDataStart, cl)
                                         val extStart = certDataStart + cl
                                       in
-                                        if extStart >= blen then
-                                          loop (blen, {certData = certData, extensions = []} :: acc)
+                                        (* cert_data<1..2^24-1>, then the
+                                           entry's own extension block *)
+                                        if cl = 0 orelse extStart + 2 > blen then NONE
                                         else
-                                          case decodeExtensions (String.extract (block, extStart, NONE)) of
-                                              NONE => NONE
-                                            | SOME es =>
-                                                let
-                                                  val entryEnd = extStart + String.size (encodeExtensions es)
-                                                in
-                                                  loop (entryEnd, {certData = certData, extensions = es} :: acc)
-                                                end
+                                          let
+                                            val extLen = 2 + Word16.toInt (bytesToWord16
+                                              (Byte.charToByte (String.sub (block, extStart)),
+                                               Byte.charToByte (String.sub (block, extStart + 1))))
+                                          in
+                                            if extStart + extLen > blen then NONE
+                                            else
+                                              case decodeExtensions
+                                                     (String.substring (block, extStart, extLen)) of
+                                                  NONE => NONE
+                                                | SOME es =>
+                                                    loop (extStart + extLen,
+                                                          {certData = certData, extensions = es} :: acc)
+                                          end
                                       end)
                         in
                           case loop (0, []) of
@@ -628,8 +690,9 @@ struct
   (* RFC 8446 sec 4.4.3: signature is opaque<0..2^16-1>, i.e. a 2-byte
      length prefix (not 3 bytes). *)
   fun encodeCertificateVerify {sigAlg, sigBytes} =
-    word16ToBytes sigAlg
-    ^ word16ToBytes (Word16.fromInt (String.size sigBytes)) ^ sigBytes
+    ( checkLen ("signature", String.size sigBytes, 65535)
+    ; word16ToBytes sigAlg
+      ^ word16ToBytes (Word16.fromInt (String.size sigBytes)) ^ sigBytes )
 
   fun decodeCertificateVerify s =
     if String.size s < 4 then NONE
@@ -642,7 +705,7 @@ struct
                    Byte.charToByte (String.sub (s, 3))))
         val i = 4
       in
-        if i + n > String.size s then NONE
+        if i + n <> String.size s then NONE
         else SOME {sigAlg = sigAlg, sigBytes = String.substring (s, i, n)}
       end
 
@@ -680,11 +743,15 @@ struct
 
   fun encodeNewSessionTicket {ticketLifetime, ticketAgeAdd, ticketNonce,
                               ticket, extensions} =
-    word32ToBytes ticketLifetime
-    ^ word32ToBytes ticketAgeAdd
-    ^ String.str (Char.chr (String.size ticketNonce)) ^ ticketNonce
-    ^ len3 (String.size ticket) ^ ticket
-    ^ encodeExtensions extensions
+    ( checkLen ("ticket nonce", String.size ticketNonce, 255)
+    ; checkLen ("ticket", String.size ticket, 65535)
+    ; if ticket = "" then raise Tls "empty ticket" else ()
+    ; word32ToBytes ticketLifetime
+      ^ word32ToBytes ticketAgeAdd
+      ^ String.str (Char.chr (String.size ticketNonce)) ^ ticketNonce
+      (* opaque ticket<1..2^16-1>: a 2-byte length *)
+      ^ word16ToBytes (Word16.fromInt (String.size ticket)) ^ ticket
+      ^ encodeExtensions extensions )
 
   fun decodeNewSessionTicket s =
     if String.size s < 8 then NONE
@@ -708,22 +775,20 @@ struct
                 val ticketNonce = String.substring (s, 9, nonceLen)
                 val ticketStart = 9 + nonceLen
               in
-                case readLen3 (s, ticketStart) of
-                    NONE => NONE
-                  | SOME (tl, i) =>
-                      if i + tl > String.size s then NONE
+                if ticketStart + 2 > String.size s then NONE
+                else
+                    let
+                      val tl = Word16.toInt (bytesToWord16
+                        (Byte.charToByte (String.sub (s, ticketStart)),
+                         Byte.charToByte (String.sub (s, ticketStart + 1))))
+                      val i = ticketStart + 2
+                    in
+                      if tl = 0 orelse i + tl > String.size s then NONE
                       else
                         let
                           val ticket = String.substring (s, i, tl)
                           val extStart = i + tl
                         in
-                          if extStart >= String.size s then
-                            SOME {ticketLifetime = ticketLifetime,
-                                  ticketAgeAdd = ticketAgeAdd,
-                                  ticketNonce = ticketNonce,
-                                  ticket = ticket,
-                                  extensions = []}
-                          else
                             case decodeExtensions (String.extract (s, extStart, NONE)) of
                                 NONE => NONE
                               | SOME exts =>
@@ -733,6 +798,7 @@ struct
                                         ticket = ticket,
                                         extensions = exts}
                         end
+                    end
               end
           end
       end
@@ -914,6 +980,25 @@ struct
   fun schedule {dhe, handshakeTranscript, applicationTranscript} =
     let
       val es = earlySecret {psk = zeros}
+      val hs = handshakeSecret {earlySecret = es, dhe = dhe}
+      val ms = masterSecret {handshakeSecret = hs}
+      val cHs = deriveSecret {secret = hs, label = "c hs traffic",
+                              transcript = handshakeTranscript}
+      val sHs = deriveSecret {secret = hs, label = "s hs traffic",
+                              transcript = handshakeTranscript}
+      val cAp = deriveSecret {secret = ms, label = "c ap traffic",
+                              transcript = applicationTranscript}
+      val sAp = deriveSecret {secret = ms, label = "s ap traffic",
+                              transcript = applicationTranscript}
+    in
+      {earlySecret = es, handshakeSecret = hs, masterSecret = ms,
+       clientHandshakeSecret = cHs, serverHandshakeSecret = sHs,
+       clientAppSecret = cAp, serverAppSecret = sAp}
+    end
+
+  fun schedulePsk {psk, dhe, handshakeTranscript, applicationTranscript} =
+    let
+      val es = earlySecret {psk = psk}
       val hs = handshakeSecret {earlySecret = es, dhe = dhe}
       val ms = masterSecret {handshakeSecret = hs}
       val cHs = deriveSecret {secret = hs, label = "c hs traffic",

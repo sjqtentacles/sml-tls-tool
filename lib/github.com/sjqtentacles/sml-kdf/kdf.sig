@@ -40,7 +40,9 @@ sig
 
   (* scrypt {password, salt, n, r, p, dkLen} -> derived key of dkLen bytes.
      `n` is the CPU/memory cost (a power of two > 1), `r` the block size factor,
-     `p` the parallelisation factor. Raises Kdf on invalid parameters. *)
+     `p` the parallelisation factor. Raises Kdf on invalid parameters: n not a
+     power of two > 1, n >= 2^(16*r) (RFC 7914 section 6), r, p or dkLen < 1,
+     or 128*r*p or dkLen above 2^30 bytes. *)
   val scrypt : {password:string, salt:string, n:int, r:int, p:int, dkLen:int}
             -> string
 end

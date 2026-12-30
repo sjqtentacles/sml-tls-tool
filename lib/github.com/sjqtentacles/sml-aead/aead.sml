@@ -24,19 +24,15 @@ struct
   (* All three constructions take a 96-bit (12-byte) nonce / IV. *)
   fun nonceLen _ = 12
 
+  fun checkLen what expected s =
+    if String.size s <> expected then
+      raise Aead (what ^ " must be " ^ Int.toString expected ^ " bytes, got "
+                  ^ Int.toString (String.size s))
+    else ()
+
   fun checkLens alg {key, nonce} =
-    let
-      val kl = keyLen alg
-      val nl = nonceLen alg
-    in
-      if String.size key <> kl then
-        raise Aead ("key must be " ^ Int.toString kl ^ " bytes, got "
-                    ^ Int.toString (String.size key))
-      else if String.size nonce <> nl then
-        raise Aead ("nonce must be " ^ Int.toString nl ^ " bytes, got "
-                    ^ Int.toString (String.size nonce))
-      else ()
-    end
+    ( checkLen "key" (keyLen alg) key
+    ; checkLen "nonce" (nonceLen alg) nonce )
 
   (* The underlying primitives share the curried shape
        seal  key nonce aad plaintext -> ciphertext||tag
@@ -45,7 +41,50 @@ struct
     | primSeal AesGcm128         = AesGcm.seal
     | primSeal AesGcm256         = AesGcm.seal
 
-  fun primOpen ChaCha20Poly1305 = ChaCha20Poly1305.open'
+  (* AesGcm.open' compares every tag byte. ChaCha20Poly1305.open' skips the
+     rest once one differs, so for it the expected tag (RFC 8439 section 2.8)
+     is recomputed here and compared with `sameTag`. *)
+  fun sameTag (a, b) =
+    let
+      fun byte s i = Word8.fromInt (Char.ord (String.sub (s, i)))
+      fun go (i, acc) =
+        if i = tagLen then acc
+        else go (i + 1, Word8.orb (acc, Word8.xorb (byte a i, byte b i)))
+    in go (0, 0w0) = 0w0 end
+
+  fun chachaTag key nonce aad ct =
+    let
+      fun zeros n = CharVector.tabulate (n, fn _ => #"\000")
+      fun pad s = zeros ((16 - String.size s mod 16) mod 16)
+      fun le64 s =
+        let
+          fun go (0, _) = []
+            | go (i, n) =
+                Char.chr (IntInf.toInt (IntInf.mod (n, 256)))
+                :: go (i - 1, IntInf.div (n, 256))
+        in String.implode (go (8, IntInf.fromInt (String.size s))) end
+      val oneTimeKey = String.substring (ChaCha20.block key nonce 0w0, 0, 32)
+    in
+      Poly1305.mac oneTimeKey
+        (String.concat [aad, pad aad, ct, pad ct, le64 aad, le64 ct])
+    end
+
+  fun chachaOpen key nonce aad sealed =
+    let val n = String.size sealed - tagLen
+    in
+      if n < 0 then NONE
+      else
+        let
+          val ct = String.substring (sealed, 0, n)
+          val tag = String.extract (sealed, n, NONE)
+        in
+          if sameTag (chachaTag key nonce aad ct, tag)
+          then SOME (ChaCha20.decrypt key nonce ct)
+          else NONE
+        end
+    end
+
+  fun primOpen ChaCha20Poly1305 = chachaOpen
     | primOpen AesGcm128         = AesGcm.open'
     | primOpen AesGcm256         = AesGcm.open'
 
@@ -59,7 +98,7 @@ struct
 
   structure Poly1305 =
   struct
-    val mac    = Poly1305.mac
-    val macHex = Poly1305.macHex
+    fun mac key msg    = (checkLen "key" 32 key; Poly1305.mac key msg)
+    fun macHex key msg = (checkLen "key" 32 key; Poly1305.macHex key msg)
   end
 end

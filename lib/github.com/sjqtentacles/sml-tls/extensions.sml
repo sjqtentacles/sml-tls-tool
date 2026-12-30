@@ -40,6 +40,15 @@ struct
     Word16.orb (Word16.<< (Word16.fromLarge (Word8.toLarge hi), 0w8),
                 Word16.fromLarge (Word8.toLarge lo))
 
+  (* Length prefixes. A value too long for its prefix is refused, not
+     wrapped. *)
+  fun len16 what s =
+    if String.size s > 65535 then raise Fail (what ^ ": too long")
+    else word16ToBytes (Word16.fromInt (String.size s))
+  fun len8 what s =
+    if String.size s > 255 then raise Fail (what ^ ": too long")
+    else String.str (Char.chr (String.size s))
+
   fun byteAt (s, i) =
     if i < 0 orelse i >= String.size s then NONE
     else SOME (Byte.charToByte (String.sub (s, i)))
@@ -65,11 +74,11 @@ struct
     let
       fun one {group, keyExchange} =
         word16ToBytes group
-        ^ word16ToBytes (Word16.fromInt (String.size keyExchange))
+        ^ len16 "key_share" keyExchange
         ^ keyExchange
       val body = String.concat (List.map one xs)
     in
-      word16ToBytes (Word16.fromInt (String.size body)) ^ body
+      len16 "key_share" body ^ body
     end
 
   fun decodeKeyShareCH (s : string) : keyShareEntry list option =
@@ -118,7 +127,7 @@ struct
   (* SH form: a single entry {group:16, klen:16, key}, no list prefix. *)
   fun encodeKeyShareSH (e : keyShareEntry) : string =
     word16ToBytes (#group e)
-    ^ word16ToBytes (Word16.fromInt (String.size (#keyExchange e)))
+    ^ len16 "key_share" (#keyExchange e)
     ^ (#keyExchange e)
 
   fun decodeKeyShareSH (s : string) : keyShareEntry option =
@@ -154,6 +163,18 @@ struct
       else String.str (Char.chr n) ^ body
     end
 
+  fun decodeSupportedVersionsCH (s : string) : Word16.word list option =
+    case byteAt (s, 0) of
+        NONE => NONE
+      | SOME lenB =>
+          let val n = Word8.toInt lenB in
+            if n = 0 orelse n mod 2 <> 0 orelse 1 + n <> String.size s then NONE
+            else
+              SOME (List.tabulate (n div 2, fn i =>
+                bytesToWord16 (Byte.charToByte (String.sub (s, 1 + 2 * i)),
+                               Byte.charToByte (String.sub (s, 2 + 2 * i)))))
+          end
+
   (* SH form: just the 2-byte selected version, no length prefix. *)
   fun decodeSelectedVersionSH (s : string) : Word16.word option =
     if String.size s <> 2 then NONE
@@ -169,7 +190,7 @@ struct
     let
       val body = String.concat (List.map word16ToBytes vs)
     in
-      word16ToBytes (Word16.fromInt (String.size body)) ^ body
+      len16 "supported_groups" body ^ body
     end
 
   fun decodeSupportedGroups (s : string) : Word16.word list option =
@@ -199,7 +220,7 @@ struct
     let
       val body = String.concat (List.map word16ToBytes vs)
     in
-      word16ToBytes (Word16.fromInt (String.size body)) ^ body
+      len16 "signature_algorithms" body ^ body
     end
 
   fun decodeSignatureAlgorithms (s : string) : Word16.word list option =
@@ -230,13 +251,11 @@ struct
      We only support name_type 0 (host_name) and encode exactly one entry. *)
   fun encodeServerName (name : string) : string =
     let
-      val nameLen = String.size name
       val entry = String.str (Char.chr 0)  (* name_type = host_name *)
-                  ^ word16ToBytes (Word16.fromInt nameLen)
+                  ^ len16 "server_name" name
                   ^ name
-      val listLen = String.size entry
     in
-      word16ToBytes (Word16.fromInt listLen) ^ entry
+      len16 "server_name" entry ^ entry
     end
 
   fun decodeServerName (s : string) : string option =
@@ -277,7 +296,7 @@ struct
         end
       val body = String.concat (List.map one xs)
     in
-      word16ToBytes (Word16.fromInt (String.size body)) ^ body
+      len16 "alpn" body ^ body
     end
 
   fun decodeAlpn (s : string) : string list option =
@@ -309,7 +328,7 @@ struct
   (* =================================================================== *)
 
   fun encodeCookie (cookie : string) : string =
-    word16ToBytes (Word16.fromInt (String.size cookie)) ^ cookie
+    len16 "cookie" cookie ^ cookie
 
   fun decodeCookie (s : string) : string option =
     case readU16 (s, 0) of
@@ -328,7 +347,7 @@ struct
 
   fun encodePskKeyExchangeModes (modes : Word8.word list) : string =
     let val body = String.implode (List.map Byte.byteToChar modes) in
-      String.str (Char.chr (String.size body)) ^ body
+      len8 "psk_key_exchange_modes" body ^ body
     end
 
   fun decodePskKeyExchangeModes (s : string) : Word8.word list option =
@@ -388,11 +407,11 @@ struct
   fun encodeOfferedPsksIdentities (ids : pskIdentity list) : string =
     let
       fun one {identity, obfuscatedTicketAge} =
-        word16ToBytes (Word16.fromInt (String.size identity)) ^ identity
+        len16 "psk identity" identity ^ identity
         ^ word32ToBytes obfuscatedTicketAge
       val body = String.concat (List.map one ids)
     in
-      word16ToBytes (Word16.fromInt (String.size body)) ^ body
+      len16 "psk identities" body ^ body
     end
 
   (* The on-the-wire length of the binder list body (each binder is a
@@ -404,9 +423,9 @@ struct
   fun encodeBinderList (binders : string list) : string =
     let
       val body = String.concat
-        (List.map (fn b => String.str (Char.chr (String.size b)) ^ b) binders)
+        (List.map (fn b => len8 "psk binder" b ^ b) binders)
     in
-      word16ToBytes (Word16.fromInt (String.size body)) ^ body
+      len16 "psk binders" body ^ body
     end
 
   fun encodeSelectedIdentity (idx : Word16.word) : string =

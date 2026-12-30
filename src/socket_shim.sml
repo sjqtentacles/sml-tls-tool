@@ -27,18 +27,34 @@ struct
       val ins = BinIO.openIn path
       val v = BinIO.inputAll ins
       val () = BinIO.closeIn ins
-    in
-      CharVector.tabulate (Word8Vector.length v, fn i =>
-        Char.chr (Word8.toInt (Word8Vector.sub (v, i))))
-    end
+    in fromVec v end
 
   (* Optional differential config from the environment:
-       TLS_TRUST_DER  path to a DER-encoded trust anchor (added to trustStore)
+       TLS_TRUST_DER  path to the DER-encoded trust anchor
+       TLS_INSECURE   1: do not check the server's certificate
+       TLS_NOW        unix time to check validity at, instead of the clock
        TLS_SNI        SNI host_name / RFC 6125 match name override *)
-  fun envTrustStore () =
-    case OS.Process.getEnv "TLS_TRUST_DER" of
-        NONE => []
-      | SOME p => [readFileBytes p handle _ => raise Shim ("cannot read " ^ p)]
+  datatype trust = Check of string list | Insecure
+  fun envTrust () =
+    case (OS.Process.getEnv "TLS_TRUST_DER", OS.Process.getEnv "TLS_INSECURE") of
+        (SOME p, NONE) =>
+          Check [readFileBytes p handle _ => raise Shim ("cannot read " ^ p)]
+      | (NONE, SOME "1") => Insecure
+      | (NONE, NONE) =>
+          raise Shim "no trusted certificate: set TLS_TRUST_DER to a DER file, \
+                     \or TLS_INSECURE=1 to accept any server"
+      | (SOME _, SOME _) => raise Shim "set only one of TLS_TRUST_DER and TLS_INSECURE"
+      | (NONE, SOME _) => raise Shim "TLS_INSECURE can only be 1"
+
+  (* The time for the validity check. IntInf and a fixed 32-bit bound, so that
+     both compilers do the same: a time that does not fit gives 0, at which no
+     certificate is valid. *)
+  fun envNow () =
+    let
+      val n = case OS.Process.getEnv "TLS_NOW" of
+                  SOME s => Option.getOpt (IntInf.fromString s, 0)
+                | NONE => Time.toSeconds (Time.now ())
+    in if n >= ~2147483648 andalso n <= 2147483647 then IntInf.toInt n else 0 end
 
   (* Send all of `s`; one sendVec may take only part of it. *)
   fun sendBytes (sock, s) =
@@ -97,6 +113,7 @@ struct
                 {host, port = _ : int, x25519PrivateKey, clientRandom,
                  legacySessionId, cipherSuites} =
     let
+      val trust = envTrust ()
       val cfg : TlsClient.clientConfig = {
         x25519PrivateKey = x25519PrivateKey,
         p256PrivateKey   = NONE,
@@ -106,19 +123,19 @@ struct
         extensions       = [],
         serverName       = (case OS.Process.getEnv "TLS_SNI" of
                                 SOME s => s | NONE => host),
-        trustStore       = envTrustStore (),
-        (* Parse TLS_NOW via IntInf + fixed 32-bit bound: an oversized value
-           yields the default 0 rather than raising Overflow under MLton's
-           32-bit int (Poly/ML's 63-bit int would accept it) -- identical on
-           both compilers. *)
-        now              = (case Option.mapPartial IntInf.fromString
-                                   (OS.Process.getEnv "TLS_NOW") of
-                                SOME n => if n >= ~2147483648 andalso n <= 2147483647
-                                          then IntInf.toInt n else 0
-                              | NONE => 0),
-        sigAlgs          = [TlsHandshake.sigRsaPssRsaSha256]
+        trustStore       = (case trust of Check anchors => anchors | Insecure => []),
+        now              = envNow (),
+        (* all that the library can verify *)
+        sigAlgs          = []
       }
-      val (client, hello) = HandshakePump.startClient cfg
+      val start =
+        case trust of
+            Check _ => HandshakePump.startClient
+          | Insecure =>
+              (TextIO.output (TextIO.stdErr, "WARNING: TLS_INSECURE=1: the server's \
+                                             \certificate is NOT checked\n");
+               HandshakePump.startClientInsecure)
+      val (client, hello) = start cfg
         handle e => raise Shim ("startHandshake: " ^ exnMessage e)
     in
       sendBytes (sock, preamble ^ hello);
@@ -137,8 +154,8 @@ struct
         cipherSuite      = cipherSuite,
         legacySessionId  = "",
         extensions       = [],
-        certChain        = [],
-        rsaPrivateKeyDer = "",
+        certChain        = [TestCredentials.certificateDer],
+        rsaPrivateKeyDer = TestCredentials.privateKeyDer,
         sigAlg           = TlsHandshake.sigRsaPssRsaSha256,
         now              = 0,
         sigAlgs          = []

@@ -17,6 +17,11 @@ sig
      then pumps bytes between the socket and `TlsClient.step` until
      either the client reaches `Connected` or the peer closes.
 
+     The server's certificate is checked against the DER certificate in the file
+     that the environment variable TLS_TRUST_DER names. Without that variable
+     nothing is sent and `Shim` is raised, unless TLS_INSECURE=1 asks for no
+     check; a warning on stderr then says so.
+
      Returns when the client reaches `Connected`, raises `Shim` on any
      transport or protocol failure. *)
   val clientHandshake :
@@ -37,7 +42,8 @@ sig
 
   (* Listen on `port`, accept one connection, and drive a TlsServer
      handshake against the connecting peer. Uses the supplied server
-     config (key, random, cipher suite). Returns when the server reaches
+     config (key, random, cipher suite) and the certificate of TestCredentials.
+     Returns when the server reaches
      `Connected`; raises `Shim` on a fatal alert, on a malformed record, or
      when the peer closes first. *)
   val serverHandshake :
