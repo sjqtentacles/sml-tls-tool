@@ -1,10 +1,23 @@
 (* sha512.sml
 
    SHA-512 over a byte string, all arithmetic on Word64.word. Padding uses a
-   128-bit big-endian length field (we only handle messages < 2^61 bytes).
-   The implementation is byte-identical on MLton and Poly/ML. *)
+   128-bit big-endian length field. Buffering, padding and the incremental
+   interface come from CodecHashFn (hash-fn.sml).
+   The implementation is byte-identical on MLton and Poly/ML.
 
-structure Sha512 :> SHA512 =
+   The compression function is a functor over the initial values and the
+   digest length, because SHA-384, SHA-512/224 and SHA-512/256 (sha384.sml,
+   sha512t.sml) differ in nothing else. Use those structures and Sha512;
+   Sha512Fn is internal. (The variants are sealed with HASH, which hides
+   lengthField.) *)
+
+functor Sha512Fn
+  (P : sig
+     (* the eight initial chaining words *)
+     val iv : Word64.word list
+     (* 64, or fewer for a truncated variant *)
+     val digestSize : int
+   end) :> SHA512 =
 struct
   val k64 : Word64.word array = Array.fromList
     [ 0wx428a2f98d728ae22, 0wx7137449123ef65cd
@@ -57,7 +70,7 @@ struct
                   Word64.fromInt (Char.ord (String.sub (s, off + i)))))
       0w0 (List.tabulate (8, fn i => i))
 
-  fun compress (hv : Word64.word array) (blk : string) (off : int) : unit =
+  fun compress (hv : Word64.word vector, blk : string, off : int) : Word64.word vector =
     let
       val w = Array.array (80, 0w0 : Word64.word)
       val () = List.app (fn i => Array.update (w, i, getBE64 blk (off + i*8)))
@@ -78,7 +91,7 @@ struct
           end)
         (List.tabulate (64, fn i => i + 16))
 
-      val vars = Array.tabulate (8, fn i => ref (Array.sub (hv, i)))
+      val vars = Array.tabulate (8, fn i => ref (Vector.sub (hv, i)))
       fun v i = Array.sub (vars, i)
 
       val () = List.app (fn i =>
@@ -111,41 +124,8 @@ struct
           end)
         (List.tabulate (80, fn i => i))
 
-      val () = List.app (fn i =>
-          Array.update (hv, i, Word64.+ (Array.sub (hv, i), !(Array.sub (vars, i)))))
-        (List.tabulate (8, fn i => i))
-    in () end
-
-  (* The low 8 bytes, big-endian, of the message length in bits. Computed in
-     Word64: mlen * 8 overflows a 32-bit int from 2^28 bytes on. *)
-  fun lengthField mlen =
-    let val bitlen = Word64.<< (Word64.fromInt mlen, 0w3)
     in
-      String.implode (List.tabulate (8, fn i =>
-        Char.chr (Word64.toInt (Word64.andb
-          (Word64.>> (bitlen, Word.fromInt (56 - i*8)), 0wxff)))))
-    end
-
-  fun digestWords (msg : string) : Word64.word array =
-    let
-      val hv = Array.fromList
-        [ 0wx6a09e667f3bcc908, 0wxbb67ae8584caa73b
-        , 0wx3c6ef372fe94f82b, 0wxa54ff53a5f1d36f1
-        , 0wx510e527fade682d1, 0wx9b05688c2b3e6c1f
-        , 0wx1f83d9abfb41bd6b, 0wx5be0cd19137e2179 ]
-      val mlen   = String.size msg
-      (* Padding: 0x80, zeros, 16-byte BE length (we only handle mlen < 2^61) *)
-      val pad1   = String.str (Char.chr 128)
-      val fill   = (112 - (mlen + 1) mod 128 + 128) mod 128
-      val zeros  = String.implode (List.tabulate (fill, fn _ => #"\000"))
-      (* High 8 bytes of 128-bit length = 0 *)
-      val lenhi  = "\000\000\000\000\000\000\000\000"
-      val padded = msg ^ pad1 ^ zeros ^ lenhi ^ lengthField mlen
-      val nblk   = String.size padded div 128
-      val () = List.app (fn b => compress hv padded (b * 128))
-                        (List.tabulate (nblk, fn i => i))
-    in
-      hv
+      Vector.tabulate (8, fn i => Word64.+ (Vector.sub (hv, i), !(Array.sub (vars, i))))
     end
 
   fun wordBytes (w : Word64.word) : string =
@@ -153,16 +133,31 @@ struct
       Char.chr (Word64.toInt (Word64.andb
         (Word64.>> (w, Word.fromInt (56 - i*8)), 0wxff)))))
 
-  fun digest msg =
-    let val hv = digestWords msg
-    in String.concat (List.tabulate (8, fn i => wordBytes (Array.sub (hv, i)))) end
+  structure H = CodecHashFn
+    (type state = Word64.word vector
+     val iv : state = Vector.fromList P.iv
+     val blockSize = 128
+     val lengthSize = 16
+     val digestSize = P.digestSize
+     val compress = compress
+     fun output st =
+       String.substring
+         (String.concat (List.tabulate (8, fn i => wordBytes (Vector.sub (st, i)))),
+          0, P.digestSize))
+  open H
 
-  fun hexDigest msg =
-    let
-      val hv = digestWords msg
-      fun hex w = StringCvt.padLeft #"0" 16 (Word64.fmt StringCvt.HEX w)
-    in
-      String.map Char.toLower
-        (String.concat (List.tabulate (8, fn i => hex (Array.sub (hv, i)))))
-    end
+  (* The low 8 bytes, big-endian, of the message length in bits: the second
+     half of the 16-byte field that `final` appends. Computed without a
+     default-int multiplication: mlen * 8 overflows a 32-bit int from 2^28
+     bytes on. *)
+  fun lengthField mlen =
+    String.extract (H.lengthBytes (IntInf.fromInt mlen), 8, NONE)
 end
+
+structure Sha512 :> SHA512 = Sha512Fn
+  (val iv : Word64.word list =
+     [ 0wx6a09e667f3bcc908, 0wxbb67ae8584caa73b
+     , 0wx3c6ef372fe94f82b, 0wxa54ff53a5f1d36f1
+     , 0wx510e527fade682d1, 0wx9b05688c2b3e6c1f
+     , 0wx1f83d9abfb41bd6b, 0wx5be0cd19137e2179 ]
+   val digestSize = 64)
