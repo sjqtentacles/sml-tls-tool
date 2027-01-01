@@ -8,9 +8,14 @@ base64.sig
 base64.sml
 crc32.sig
 crc32.sml
+hash.sig
+hash-fn.sml
 sha1.sig
 sha1.sml
 sha256.sig
 sha256.sml
+sha224.sml
 sha512.sig
 sha512.sml
+sha384.sml
+sha512t.sml

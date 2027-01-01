@@ -23,21 +23,44 @@ struct
     else if c >= #"A" andalso c <= #"F" then SOME (Char.ord c - Char.ord #"A" + 10)
     else NONE
 
-  fun decode s =
+  datatype error =
+      BadChar of int * char
+    | BadLength of int
+    | BadPadding of int
+    | NonCanonical
+  datatype 'a result = Ok of 'a | Err of error
+
+  fun errorMessage e =
+    case e of
+        BadChar (i, c) =>
+          "invalid character #\"" ^ Char.toString c ^ "\" at offset "
+          ^ Int.toString i
+      | BadLength n => "invalid input length " ^ Int.toString n
+      | BadPadding i => "misplaced padding at offset " ^ Int.toString i
+      | NonCanonical => "non-zero unused bits in the last character"
+
+  fun decodeResult s =
     let
       val n = String.size s
+      (* offset of the first non-hex character, if any *)
+      fun bad i =
+        if i >= n then NONE
+        else case hexVal (String.sub (s, i)) of
+                 NONE => SOME i
+               | SOME _ => bad (i + 1)
+      fun nib i = valOf (hexVal (String.sub (s, i)))
     in
-      if n mod 2 <> 0 then NONE
-      else
-        let
-          fun loop i acc =
-            if i >= n then SOME (String.implode (List.rev acc))
-            else
-              case (hexVal (String.sub (s, i)), hexVal (String.sub (s, i + 1))) of
-                  (SOME hi, SOME lo) => loop (i + 2) (Char.chr (hi * 16 + lo) :: acc)
-                | _ => NONE
-        in
-          loop 0 []
-        end
+      case bad 0 of
+          SOME i => Err (BadChar (i, String.sub (s, i)))
+        | NONE =>
+            if n mod 2 <> 0 then Err (BadLength n)
+            else Ok (CharVector.tabulate (n div 2, fn j =>
+                       Char.chr (nib (2 * j) * 16 + nib (2 * j + 1))))
     end
+
+  fun decode s =
+    case decodeResult s of Ok bytes => SOME bytes | Err _ => NONE
+
+  fun encodeBytes v = encode (Byte.bytesToString v)
+  fun decodeBytes s = Option.map Byte.stringToBytes (decode s)
 end

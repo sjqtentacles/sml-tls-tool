@@ -1,5 +1,5 @@
 (* Source files for sml-crypto, in dependency order. Pulls in the vendored
-   sml-codec sources (SHA-256 + Base64/Base16) it builds on. *)
+   sml-codec sources (SHA-1/256/512 + Base64/Base16) it builds on. *)
 
 $(SML_LIB)/basis/basis.mlb
 

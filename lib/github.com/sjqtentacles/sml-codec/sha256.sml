@@ -1,9 +1,19 @@
 (* sha256.sml
 
-   SHA-256 over a byte string, all arithmetic on Word32.word. Padding and
-   block splitting mirror sha1.sml. *)
+   SHA-256 over a byte string, all arithmetic on Word32.word. Buffering,
+   padding and the incremental interface come from CodecHashFn (hash-fn.sml).
 
-structure Sha256 :> SHA256 =
+   The compression function is a functor over the initial values and the
+   digest length, because SHA-224 (sha224.sml) differs in nothing else. Use
+   the structures Sha256 and Sha224; Sha256Fn is internal. *)
+
+functor Sha256Fn
+  (P : sig
+     val iv : Word32.word * Word32.word * Word32.word * Word32.word
+              * Word32.word * Word32.word * Word32.word * Word32.word
+     (* 32, or 28 for the truncated variant *)
+     val digestSize : int
+   end) :> HASH =
 struct
   val andb = Word32.andb
   val orb  = Word32.orb
@@ -33,43 +43,19 @@ struct
      0wx5b9cca4f,0wx682e6ff3,0wx748f82ee,0wx78a5636f,0wx84c87814,0wx8cc70208,
      0wx90befffa,0wxa4506ceb,0wxbef9a3f7,0wxc67178f2]
 
-  fun padded (msg : string) : Word32.word list =
-    let
-      val len = String.size msg
-      val bitLen = IntInf.fromInt len * 8
-      val withOne = msg ^ String.str (Char.chr 0x80)
-      val padZeros : int =
-        let val m = String.size withOne mod 64
-        in if m <= 56 then 56 - m else 120 - m end
-      val zeros = String.implode (List.tabulate (padZeros, fn _ => Char.chr 0))
-      fun lenByte (i : int) =
-        Char.chr (IntInf.toInt (IntInf.andb (IntInf.~>> (bitLen, Word.fromInt (i * 8)), 0xFF)))
-      val lenBytes = String.implode (List.map lenByte [7,6,5,4,3,2,1,0])
-      val full = withOne ^ zeros ^ lenBytes
-      val n = String.size full
-      fun word (i : int) =
-        let fun b (kk : int) = Word32.fromInt (Char.ord (String.sub (full, i + kk)))
-        in (b 0 << 0w24) orb (b 1 << 0w16) orb (b 2 << 0w8) orb (b 3) end
-      fun loop (i : int) acc = if i >= n then List.rev acc else loop (i + 4) (word i :: acc)
-    in
-      loop 0 []
-    end
+  (* Big-endian 32-bit word at byte offset i of s. *)
+  fun word (s, i : int) =
+    let fun b (kk : int) = Word32.fromInt (Char.ord (String.sub (s, i + kk)))
+    in (b 0 << 0w24) orb (b 1 << 0w16) orb (b 2 << 0w8) orb (b 3) end
 
-  fun chunk16 ws =
-    case ws of
-        [] => []
-      | _ =>
-          let
-            fun take 0 xs acc = (List.rev acc, xs)
-              | take (j : int) (x :: xs) acc = take (j - 1) xs (x :: acc)
-              | take _ [] acc = (List.rev acc, [])
-            val (blk, rest) = take 16 ws []
-          in blk :: chunk16 rest end
-
-  fun processBlock ((h0,h1,h2,h3,h4,h5,h6,h7), block) =
+  (* Absorb the 64-byte block at s[off ..]. *)
+  fun processBlock ((h0,h1,h2,h3,h4,h5,h6,h7), s, off) =
     let
       val w = Array.array (64, 0w0 : Word32.word)
-      val _ = List.foldl (fn (x, i) => (Array.update (w, i, x); i + 1)) 0 block
+      fun load (i : int) =
+        if i >= 16 then ()
+        else (Array.update (w, i, word (s, off + 4 * i)); load (i + 1))
+      val () = load 0
       fun extend (i : int) =
         if i >= 64 then ()
         else
@@ -102,15 +88,6 @@ struct
       (h0 ++ a, h1 ++ b, h2 ++ c, h3 ++ d, h4 ++ e, h5 ++ f, h6 ++ g, h7 ++ h)
     end
 
-  fun digestWords msg =
-    let
-      val blocks = chunk16 (padded msg)
-      val init = (0wx6a09e667,0wxbb67ae85,0wx3c6ef372,0wxa54ff53a,
-                  0wx510e527f,0wx9b05688c,0wx1f83d9ab,0wx5be0cd19)
-    in
-      List.foldl (fn (blk, st) => processBlock (st, blk)) init blocks
-    end
-
   fun wordBytes w =
     String.implode
       (List.map
@@ -119,11 +96,24 @@ struct
 
   fun toList (a,b,c,d,e,f,g,h) = [a,b,c,d,e,f,g,h]
 
-  fun digest msg =
-    String.concat (List.map wordBytes (toList (digestWords msg)))
-
-  fun hexDigest msg =
-    let fun hex w = StringCvt.padLeft #"0" 8 (Word32.fmt StringCvt.HEX w)
-    in String.map Char.toLower
-         (String.concat (List.map hex (toList (digestWords msg)))) end
+  type w = Word32.word
+  structure H = CodecHashFn
+    (type state = w * w * w * w * w * w * w * w
+     val iv : state = P.iv
+     val blockSize = 64
+     val lengthSize = 8
+     val digestSize = P.digestSize
+     val compress = processBlock
+     (* SHA-224 is SHA-256 with other initial values, cut to 28 bytes. *)
+     fun output st =
+       String.substring
+         (String.concat (List.map wordBytes (toList st)), 0, P.digestSize))
+  open H
 end
+
+structure Sha256 :> SHA256 = Sha256Fn
+  (val iv : Word32.word * Word32.word * Word32.word * Word32.word
+            * Word32.word * Word32.word * Word32.word * Word32.word =
+     (0wx6a09e667,0wxbb67ae85,0wx3c6ef372,0wxa54ff53a,
+      0wx510e527f,0wx9b05688c,0wx1f83d9ab,0wx5be0cd19)
+   val digestSize = 32)
